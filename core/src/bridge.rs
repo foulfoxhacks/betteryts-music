@@ -431,7 +431,16 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 		"library.statsOff" => {
 			let off: bool = arg(a, "off")?;
-			library_op(|l| l.stats_off = off)
+			// A failed save puts the switch back, so memory never disagrees with the disk.
+			with_state(|s| {
+				let before = s.store.lib.stats_off;
+				s.store.lib.stats_off = off;
+				if let Err(e) = s.store.save() {
+					s.store.lib.stats_off = before;
+					return Err(e.into());
+				}
+				Ok(json!({ "result": off, "library": library_view(&s.store.lib)? }))
+			})
 		}
 		"library.clearHistory" => library_op(|l| l.history.clear()),
 		"library.removeHistory" => {

@@ -248,6 +248,8 @@ data class Library(
     val pinned: List<String> = emptyList(),
     val worldSends: List<WorldSend> = emptyList(),
     val disliked: List<Track> = emptyList(),
+    /** Listening stats are switched off (Library › Insights). */
+    val statsOff: Boolean = false,
 ) {
     fun isPinned(key: String) = key in pinned
     private val dislikedIds: Set<String> by lazy { disliked.mapTo(HashSet()) { it.id } }
@@ -271,6 +273,7 @@ data class Library(
             pinned = o.optJSONArray("pinned")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) } } ?: emptyList(),
             worldSends = o.optJSONArray("worldSends").mapObjects(WorldSend::from),
             disliked = Track.list(o.optJSONArray("disliked")),
+            statsOff = o.optBoolean("statsOff"),
         )
     }
 }

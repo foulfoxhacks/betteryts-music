@@ -374,9 +374,9 @@ private fun Bars(values: List<Int>) {
 private fun InsightsBody(vm: AppViewModel, i: Insights) {
     var confirmClear by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Worked out on this phone from what you play. Never uploaded, and not part of backups.", color = Brand.Muted, fontSize = 12.sp)
+        Text("Worked out on this phone from what you play. Never uploaded, and not part of BetterYTS backups.", color = Brand.Muted, fontSize = 12.sp)
         SwitchRow("Record listening stats", if (i.statsOff) "Off: plays, time and skips aren't counted. History still works." else "Plays, listening time and skips are counted here.", !i.statsOff) { vm.setStatsOff(!it) }
-        if (i.totalPlays == 0L) {
+        if (i.totalPlays == 0L && i.minutes == 0L) {
             EmptyNote("No stats yet", "Play some songs and your listening shows up here: top artists, minutes, streaks and when you listen.")
             return@Column
         }
@@ -433,7 +433,7 @@ private fun InsightsBody(vm: AppViewModel, i: Insights) {
         val tracks = i.mostSkipped.map { it.track }
         i.mostSkipped.forEachIndexed { n, t -> TrackRow(vm, t.track, onClick = { vm.playTracks(tracks, n) }, leading = "${t.plays}×") }
     }
-    if (i.totalPlays > 0L) {
+    if (i.totalPlays > 0L || i.minutes > 0L || i.skips > 0L) {
         BrandButton("Clear listening stats", { confirmClear = true }, Modifier.padding(16.dp), icon = AppIcons.Delete)
     }
     if (confirmClear) {
