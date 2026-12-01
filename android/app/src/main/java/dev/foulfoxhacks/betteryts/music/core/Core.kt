@@ -117,9 +117,17 @@ object Core {
     suspend fun played(track: Track, hour: Int, day: Long) = libraryOp("played", args("track" to track.toJson(), "hour" to hour, "day" to day)).first
 
     /** Time actually listened to a song, reported when it stops. */
-    suspend fun listened(id: String, seconds: Long) {
-        request("library.listened", args("id" to id, "seconds" to seconds))
+    suspend fun listened(id: String, seconds: Long, day: Long) {
+        request("library.listened", args("id" to id, "seconds" to seconds, "day" to day))
     }
+
+    /** A song skipped in its first 30 seconds, on local epoch [day]. */
+    suspend fun skipped(id: String, day: Long) {
+        request("library.skipped", args("id" to id, "day" to day))
+    }
+
+    /** Switches listening stats off (nothing is recorded) or back on. */
+    suspend fun setStatsOff(off: Boolean) = libraryOp("statsOff", args("off" to off)).first
 
     suspend fun removeHistory(id: String) = libraryOp("removeHistory", args("id" to id)).first
     suspend fun clearStats() = libraryOp("clearStats").first

@@ -414,10 +414,32 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 		"library.listened" => {
 			let (id, seconds): (String, u64) = (arg(a, "id")?, arg(a, "seconds")?);
+			let day: Option<u32> = arg(a, "day")?;
 			with_state(|s| {
-				s.store.lib.add_listened(&id, seconds);
+				s.store.lib.add_listened(&id, seconds, day);
 				s.store.save()?;
 				Ok(Value::Null)
+			})
+		}
+		"library.skipped" => {
+			let (id, day): (String, Option<u32>) = (arg(a, "id")?, arg(a, "day")?);
+			with_state(|s| {
+				s.store.lib.record_skip(&id, day);
+				s.store.save()?;
+				Ok(Value::Null)
+			})
+		}
+		"library.statsOff" => {
+			let off: bool = arg(a, "off")?;
+			// A failed save puts the switch back, so memory never disagrees with the disk.
+			with_state(|s| {
+				let before = s.store.lib.stats_off;
+				s.store.lib.stats_off = off;
+				if let Err(e) = s.store.save() {
+					s.store.lib.stats_off = before;
+					return Err(e.into());
+				}
+				Ok(json!({ "result": off, "library": library_view(&s.store.lib)? }))
 			})
 		}
 		"library.clearHistory" => library_op(|l| l.history.clear()),

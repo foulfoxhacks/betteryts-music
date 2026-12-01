@@ -181,6 +181,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             settings = Core.settings()
             applyPlugins()
             library = Core.library()
+            statsSwitchedOff = library.statsOff
             queue = Core.queueGet()
             sync = Core.syncGet()
             restoreQueue()
@@ -822,7 +823,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         library = lib
         if (on == true) {
             say("Disliked: you won't hear it on stations${if (skipDisliked) " and it's skipped in the queue" else ""}", "Undo" to { toggleDislike(track); Unit })
-            if (queue.current?.id == track.id && skipDisliked && room == null) next()
+            if (queue.current?.id == track.id && skipDisliked && room == null) next(byUser = false)
         } else {
             message = "Dislike removed"
         }
@@ -1131,13 +1132,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         if (p.currentId == null) playCurrent() else p.toggle()
     }
 
-    fun next() {
+    /** [byUser] is false when the app moves on by itself (an error, a disliked song): not a skip in stats. */
+    fun next(byUser: Boolean = true) {
         if (room != null) {
             roomSend("next")
             return
         }
         val skipped = queue.current
-        if (skipped != null && (player?.position ?: 0f) < 30f) stationFeedback(skipped, "skip")
+        if (skipped != null && (player?.position ?: 0f) < 30f) {
+            stationFeedback(skipped, "skip")
+            if (byUser && !statsSwitchedOff) {
+                val day = java.time.LocalDate.now().toEpochDay()
+                io { runCatching { Core.skipped(skipped.id, day) } }
+            }
+        }
         nextLocal()
     }
 
@@ -1348,7 +1356,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         val now = java.time.ZonedDateTime.now()
         if (skipDisliked && library.isDisliked(t.id) && room == null) {
             message = "Skipped a song you disliked"
-            next()
+            next(byUser = false)
             return
         }
         io {
@@ -1366,6 +1374,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     private var listenId: String? = null
     private var listenAt = -1f
     private var listenSeconds = 0f
+    /** The local day the buffered seconds belong to. */
+    private var listenDay = 0L
 
     /** The play being timed for scrobbling: song, start time, seconds listened. */
     private var playTrack: Track? = null
@@ -1393,24 +1403,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         listenAt = seconds
         // Ticks come every half second; anything bigger is a seek, not listening.
         if (player?.playing == true && step > 0f && step <= 2.5f) {
-            listenSeconds += step
+            // A new day: report what belongs to the old one first.
+            val today = java.time.LocalDate.now().toEpochDay()
+            if (today != listenDay) {
+                flushListening(keep = true)
+                listenDay = today
+            }
+            // Time while stats are off is never counted, not even later.
+            if (!statsSwitchedOff) listenSeconds += step
             if (playTrack?.id == id) playListened += step
         }
         if (listenSeconds >= 120f) flushListening(keep = true)
     }
 
-    private fun flushListening(keep: Boolean = false) {
-        val id = listenId ?: return
+    /** Takes the buffered listening (song, seconds, day) for reporting; null when there's none. */
+    private fun takeListening(keep: Boolean): Triple<String, Long, Long>? {
+        val id = listenId ?: return null
         val secs = listenSeconds.toLong()
         listenSeconds = 0f
         if (!keep) listenId = null
-        if (secs <= 0) return
+        return if (secs > 0) Triple(id, secs, listenDay) else null
+    }
+
+    private suspend fun reportListening(p: Triple<String, Long, Long>) {
+        try {
+            Core.listened(p.first, p.second, p.third)
+        } catch (_: CoreException) {
+        }
+    }
+
+    private fun flushListening(keep: Boolean = false) {
+        val p = takeListening(keep) ?: return
         viewModelScope.launch {
             ready.join()
-            try {
-                Core.listened(id, secs)
-            } catch (_: CoreException) {
-            }
+            reportListening(p)
         }
     }
 
@@ -1452,7 +1478,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         if (id == null || queue.current?.id != id) return
         viewModelScope.launch {
             delay(1500)
-            if (queue.current?.id == id) next()
+            if (queue.current?.id == id) next(byUser = false)
         }
     }
 
@@ -1610,6 +1636,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         } catch (e: CoreException) {
             Load.Failed(e.message ?: "Couldn't work out your stats")
         }
+    }
+
+    /**
+     * The stats switch as the user last set it. Kept apart from [library], which any older library
+     * reply can overwrite; set at start-up, on the switch (right away) and from the core's answer.
+     */
+    var statsSwitchedOff by mutableStateOf(false)
+        private set
+
+    fun setStatsOff(off: Boolean) {
+        val was = statsSwitchedOff
+        statsSwitchedOff = off
+        // Time listened before switching off still counts: reported first, in the same job.
+        val pending = if (off) takeListening(keep = true) else null
+        io {
+            pending?.let { reportListening(it) }
+            try {
+                applyStatsOff(off)
+            } catch (e: CoreException) {
+                statsSwitchedOff = was
+                throw e
+            }
+        }
+    }
+
+    private suspend fun applyStatsOff(off: Boolean) {
+        library = Core.setStatsOff(off)
+        statsSwitchedOff = library.statsOff
+        message = if (off) "Listening stats are off" else "Listening stats are on"
+        loadInsights()
     }
 
     fun clearListeningStats() = io {

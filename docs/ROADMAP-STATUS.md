@@ -96,8 +96,10 @@ sideload updater (`update/Updater.kt`).
 - **Exists:** Library › Insights (`smart.rs` `insights`, `ui/PowerScreens.kt` `InsightsBody`):
   total minutes, plays, distinct artists, current/longest streak, plays by hour of day, listener
   type, top 5 artists and songs, clear stats. Local only, not in backups.
-- **Missing:** listening time by day/week/month/year, skip counts, a yearly summary, and a switch
-  to stop recording stats.
+- **Done since the audit:** minutes today / 7 / 30 / 365 days, a 30-day chart, skips (Next in a
+  song's first 30 seconds) with the most skipped songs, this calendar year's summary, and a
+  "Record listening stats" switch (`library.rs` `DayStat`, `record_skip`, `stats_off`;
+  `smart.rs` `insights`). Day-by-day time starts counting from this version.
 
 ## 3.11 Import
 
@@ -120,4 +122,5 @@ Each feature lands as its own PR; this list is updated with every merge.
 | Feature | Outline | PR | Status |
 |---|---|---|---|
 | Queue history: restore a previous queue, remove duplicates | 3.5 | [#15](https://github.com/foulfoxhacks/betteryts-music/pull/15) | done |
-| Library sorting: title, artist, most played, last played | 3.7 | [#16](https://github.com/foulfoxhacks/betteryts-music/pull/16) | in review |
+| Library sorting: title, artist, most played, last played | 3.7 | [#16](https://github.com/foulfoxhacks/betteryts-music/pull/16) | done |
+| Statistics: time by period, skips, yearly summary, off switch | 3.10 | [#17](https://github.com/foulfoxhacks/betteryts-music/pull/17) | in review |
