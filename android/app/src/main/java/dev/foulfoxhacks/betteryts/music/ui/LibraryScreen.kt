@@ -63,9 +63,17 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
 
     fun Track.matches() = q.isEmpty() || title.contains(q, true) || artist.contains(q, true)
     val liked = lib.favorites.filter { it.matches() }
-    // Songs sort in the core, which has the play counts; the list shows unsorted until it answers.
-    val songs by produceState(liked, liked, sort) {
-        value = if (sort == "natural") liked else runCatching { Core.sortTracks(liked, sort) }.getOrDefault(liked)
+    // Play-count sorts run in the core, which has the counts, and only where songs show; they
+    // re-run after each play (history changes). The list shows unsorted until the core answers.
+    val byPlays = sort == "mostPlayed" || sort == "recentlyPlayed"
+    val songsShown = tab == "songs" || tab == "all"
+    val songs by produceState(liked, liked, sort, songsShown, if (byPlays) lib.history else null) {
+        value = when {
+            sort == "title" -> liked.sortedBy { it.title.lowercase() }
+            sort == "artist" -> liked.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
+            byPlays && songsShown -> runCatching { Core.sortTracks(liked, sort) }.getOrDefault(liked)
+            else -> liked
+        }
     }
     val playlists = lib.playlists.filter { q.isEmpty() || it.name.contains(q, true) }.let { if (az) it.sortedBy { p -> p.name.lowercase() } else it }
     val artists = lib.followed.filter { q.isEmpty() || it.name.contains(q, true) }.let { if (az) it.sortedBy { a -> a.name.lowercase() } else it }
