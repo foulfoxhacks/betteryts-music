@@ -626,6 +626,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         stations = Core.stationStop()
     }
 
+    /** Leaves the station after a queue change the core already accepted; a failure here mustn't undo it. */
+    private suspend fun leaveStation() {
+        try {
+            stopStation()
+        } catch (_: CoreException) {
+        }
+    }
+
     /** With 3 or fewer songs left, adds more from the station (or starts one from what's playing). */
     private fun topUpRadio() {
         val q = queue
@@ -1078,8 +1086,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
         io {
             // A new list you chose; when it runs out, a new station grows from its last song.
-            stopStation()
-            applyQueue(Core.queueSet(tracks, start, shuffle, remember = true))
+            val q = Core.queueSet(tracks, start, shuffle, remember = true)
+            leaveStation()
+            applyQueue(q)
             playCurrent()
         }
     }
@@ -1260,8 +1269,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         closePreviousQueues()
         if (!notInRoom("Restoring a queue")) return
         io {
-            stopStation()
-            applyQueue(Core.queueRestore(index, saved.savedAt))
+            val q = Core.queueRestore(index, saved.savedAt)
+            leaveStation()
+            applyQueue(q)
             playCurrent()
             say("Previous queue restored")
         }
@@ -1282,9 +1292,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         if (before.tracks.isEmpty()) return
         val at = player?.position ?: 0f
         io {
-            stopStation()
+            val q = Core.queueClear(remember = true)
+            leaveStation()
             player?.pause()
-            applyQueue(Core.queueClear(remember = true))
+            applyQueue(q)
             val undo: () -> Unit = {
                 io {
                     applyQueue(Core.queueSet(before.tracks, before.position.coerceAtLeast(0), shuffle = false))

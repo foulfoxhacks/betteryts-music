@@ -536,7 +536,9 @@ impl Library {
 		let tracks: Vec<Track> = tracks.into_iter().skip(start).take(MAX_SAVED_QUEUE_TRACKS).collect();
 		let same = |q: &SavedQueue| q.tracks.len() == tracks.len() && q.tracks.iter().zip(&tracks).all(|(a, b)| a.id == b.id);
 		self.queues.retain(|q| !same(q));
-		self.queues.insert(0, SavedQueue { tracks, position: position - start, saved_at: at });
+		// Later than every kept entry, so `saved_at` names exactly one queue.
+		let saved_at = self.queues.iter().map(|q| q.saved_at + 1).max().unwrap_or(0).max(at);
+		self.queues.insert(0, SavedQueue { tracks, position: position - start, saved_at });
 		self.queues.truncate(MAX_QUEUES);
 		true
 	}
@@ -797,6 +799,8 @@ mod tests {
 		l.remember_queue(vec![t("a"), t("b")], 0, 3);
 		assert_eq!(l.queues.len(), 2, "the same list moves to the top");
 		assert_eq!((l.queues[0].saved_at, l.queues[0].position), (3, 0));
+		l.remember_queue(vec![t("d")], 0, 3);
+		assert_eq!(l.queues[0].saved_at, 4, "saved in the same millisecond: still unique");
 		for i in 0..20 {
 			l.remember_queue(vec![t(&format!("x{i}"))], 0, 10 + i);
 		}
