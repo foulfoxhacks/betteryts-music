@@ -705,17 +705,23 @@ pub fn lyrics(track: &Track) -> Result<Option<Lyrics>, String> {
 	let search = format!("https://lrclib.net/api/search?track_name={}&artist_name={}", enc(&track.title), enc(&track.artist));
 	let Some(list) = get(search)? else { return Ok(None) };
 	let candidates = list.as_array().cloned().unwrap_or_default();
-	// Prefer synced lyrics with a matching length.
-	let close = |v: &Value| match (track.duration_seconds, v.get("duration").and_then(Value::as_f64)) {
-		(Some(want), Some(have)) => (have - want as f64).abs() <= 4.0,
-		_ => true,
+	Ok(pick_lyrics(&candidates, track.duration_seconds).map(lyrics_from))
+}
+
+/// Synced lyrics of a matching length first; then the synced version closest in length (a music
+/// video with an intro is longer than the album cut LRCLIB has); then any match; then the first.
+fn pick_lyrics(candidates: &[Value], want: Option<u32>) -> Option<&Value> {
+	let diff = |v: &Value| match (want, v.get("duration").and_then(Value::as_f64)) {
+		(Some(w), Some(have)) => (have - f64::from(w)).abs(),
+		_ => 0.0,
 	};
-	let best = candidates
+	let synced = |v: &&Value| s(v, "syncedLyrics").is_some();
+	candidates
 		.iter()
-		.find(|v| close(v) && s(v, "syncedLyrics").is_some())
-		.or_else(|| candidates.iter().find(|v| close(v)))
-		.or_else(|| candidates.first());
-	Ok(best.map(lyrics_from))
+		.filter(synced)
+		.min_by(|a, b| diff(a).total_cmp(&diff(b)))
+		.or_else(|| candidates.iter().find(|v| diff(v) <= 4.0))
+		.or_else(|| candidates.first())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -922,6 +928,20 @@ mod tests {
 		assert!(s.enabled("dearrow"));
 		assert!(s.set_plugin("dearrow", false));
 		assert!(!s.enabled("dearrow"));
+	}
+
+	#[test]
+	fn lyrics_pick_the_closest_synced_version() {
+		let c = vec![
+			serde_json::json!({ "duration": 300.0, "plainLyrics": "plain only" }),
+			serde_json::json!({ "duration": 180.0, "syncedLyrics": "[00:01.00]radio edit" }),
+			serde_json::json!({ "duration": 212.0, "syncedLyrics": "[00:01.00]album" }),
+		];
+		// A 3:45 music video: no version within 4 s, so the synced one closest in length wins.
+		assert_eq!(pick_lyrics(&c, Some(225)).and_then(|v| v["duration"].as_f64()), Some(212.0));
+		assert_eq!(pick_lyrics(&c, Some(181)).and_then(|v| v["duration"].as_f64()), Some(180.0));
+		assert_eq!(pick_lyrics(&c[..1], Some(181)).and_then(|v| v["duration"].as_f64()), Some(300.0), "falls back to what exists");
+		assert!(pick_lyrics(&[], None).is_none());
 	}
 
 	#[test]

@@ -143,6 +143,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var captionsOn by mutableStateOf(playPrefs.getBoolean("captions", true))
         private set
 
+    /** Video or song: song mode shows the artwork over the (still playing) video. Remembered. */
+    var videoMode by mutableStateOf(playPrefs.getBoolean("video", true))
+        private set
+
+    fun changeVideoMode(on: Boolean) {
+        videoMode = on
+        playPrefs.edit().putBoolean("video", on).apply()
+    }
+
+    /**
+     * Per-song lyric timing in seconds (+ = lines later). LRCLIB times lyrics to the album audio;
+     * a music video with an intro or a different cut is off by a fixed amount, so it's remembered.
+     */
+    private val lyricsOffsets = mutableStateMapOf<String, Float>()
+
+    fun lyricsOffset(id: String): Float = lyricsOffsets[id] ?: playPrefs.getFloat("lyr:$id", 0f)
+
+    fun nudgeLyrics(id: String, step: Float) {
+        val v = (Math.round((lyricsOffset(id) + step) * 10) / 10f).coerceIn(-60f, 60f)
+        lyricsOffsets[id] = v
+        playPrefs.edit().apply { if (v == 0f) remove("lyr:$id") else putFloat("lyr:$id", v) }.apply()
+    }
+
     /** Resume positions are saved twice a second by the player; only write every few seconds. */
     private var lastProgressAt = 0L
     private var endedId: String? = null
