@@ -180,6 +180,13 @@ data class ArtistPage(
 
 enum class Repeat { Off, All, One }
 
+/** A queue you moved away from (Up next › Previous queues). */
+data class SavedQueue(val savedAt: Long, val count: Int, val current: Track?, val tracks: List<Track>) {
+    companion object {
+        fun from(o: JSONObject) = SavedQueue(o.optLong("savedAt"), o.optInt("count"), o.optJSONObject("current")?.let(Track::from), Track.list(o.optJSONArray("tracks")))
+    }
+}
+
 data class QueueState(
     val tracks: List<Track> = emptyList(),
     val position: Int = -1,

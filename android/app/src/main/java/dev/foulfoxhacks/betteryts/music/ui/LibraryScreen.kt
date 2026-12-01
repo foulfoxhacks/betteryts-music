@@ -169,6 +169,7 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
             }
 
             "history" -> {
+                if (q.isEmpty()) item { BrandButton("Previous queues", { vm.openPreviousQueues() }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), icon = AppIcons.History) }
                 if (history.isEmpty()) {
                     item { EmptyNote(if (q.isEmpty()) "Nothing played yet" else "No matches", "Songs you play show up here.") }
                 } else {

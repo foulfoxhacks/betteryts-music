@@ -9,6 +9,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -51,6 +55,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -187,6 +192,39 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
             }
         }
     }
+}
+
+/** Up next › Previous queues: queues you replaced or cleared, newest first. */
+@Composable
+fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxhacks.betteryts.music.core.SavedQueue>>) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { vm.closePreviousQueues() },
+        containerColor = Brand.Raised,
+        title = { Text("Previous queues", color = Brand.Paper, fontWeight = FontWeight.Bold) },
+        text = {
+            when (state) {
+                Load.Loading -> Loading()
+                is Load.Failed -> ErrorBox(state.message) { vm.openPreviousQueues() }
+                is Load.Ready -> if (state.value.isEmpty()) {
+                    Text("Queues you replace or clear show up here, so you can go back to them.", color = Brand.Muted, fontSize = 14.sp)
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        itemsIndexed(state.value) { i, sq ->
+                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { vm.restorePreviousQueue(i, sq) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                RemoteImage(sq.current?.art, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
+                                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                    Text(sq.current?.title ?: "Queue", color = Brand.Paper, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val ago = android.text.format.DateUtils.getRelativeTimeSpanString(sq.savedAt, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS)
+                                    Text("${sq.count} song${if (sq.count == 1) "" else "s"} · $ago", color = Brand.Muted, fontSize = 12.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = { vm.closePreviousQueues() }) { Text("Close", color = Brand.Muted) } },
+    )
 }
 
 /** "Song | Video": song shows the artwork in the video's place (the audio is the same either way). */
@@ -348,12 +386,14 @@ private fun LazyListScope.upNext(vm: AppViewModel, q: dev.foulfoxhacks.betteryts
             }
         }
     }
-    if (q.tracks.isNotEmpty()) {
-        item(key = "queue-actions") {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    item(key = "queue-actions") {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (q.tracks.isNotEmpty()) {
                 BrandButton("Save as playlist", { vm.saveQueueAsPlaylist() }, icon = AppIcons.PlaylistAdd)
+                BrandButton("Remove repeats", { vm.dedupeQueue() })
                 BrandButton("Clear", { vm.clearQueue() }, icon = AppIcons.Delete)
             }
+            BrandButton("Previous queues", { vm.openPreviousQueues() }, icon = AppIcons.History)
         }
     }
     itemsIndexed(q.tracks, key = { i, t -> "q-$i-" + t.id }) { i, t ->

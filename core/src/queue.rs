@@ -216,6 +216,18 @@ impl Queue {
 		self.pos = self.order.iter().position(|&i| i == current).unwrap_or(0);
 	}
 
+	/// Removes repeats of a song, keeping its first place in play order (and the current song).
+	/// Returns how many were removed.
+	pub fn dedupe(&mut self) -> usize {
+		let Some(current) = self.order.get(self.pos).copied() else { return 0 };
+		let mut seen = std::collections::HashSet::from([self.items[current].id.clone()]);
+		let before = self.order.len();
+		let items = &self.items;
+		self.order.retain(|&i| i == current || seen.insert(items[i].id.clone()));
+		self.pos = self.order.iter().position(|&i| i == current).unwrap_or(0);
+		before - self.order.len()
+	}
+
 	pub fn toggle_shuffle(&mut self) -> bool {
 		self.shuffle = !self.shuffle;
 		if self.order.is_empty() {
@@ -344,6 +356,18 @@ mod tests {
 		}
 		assert!(q.current().is_none());
 		assert_eq!(q.view().position, -1);
+	}
+
+	#[test]
+	fn dedupe_keeps_first_places_and_the_current_song() {
+		let mut q = Queue::new(Rng::seeded(1));
+		assert_eq!(q.dedupe(), 0);
+		q.set(vec![t("a"), t("b"), t("a"), t("c"), t("b"), t("a")], 2, false);
+		assert_eq!(cur(&q), "a");
+		assert_eq!(q.dedupe(), 3);
+		assert_eq!(ids(&q), ["b", "a", "c"], "the playing copy of a stays, the earlier one goes");
+		assert_eq!(cur(&q), "a");
+		assert_eq!(q.view().position, 1);
 	}
 
 	#[test]

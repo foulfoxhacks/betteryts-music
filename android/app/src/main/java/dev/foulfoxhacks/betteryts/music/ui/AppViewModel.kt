@@ -22,6 +22,7 @@ import dev.foulfoxhacks.betteryts.music.core.Item
 import dev.foulfoxhacks.betteryts.music.core.Library
 import dev.foulfoxhacks.betteryts.music.core.Link
 import dev.foulfoxhacks.betteryts.music.core.QueueState
+import dev.foulfoxhacks.betteryts.music.core.SavedQueue
 import dev.foulfoxhacks.betteryts.music.core.Repeat
 import dev.foulfoxhacks.betteryts.music.core.SmartPlaylist
 import dev.foulfoxhacks.betteryts.music.core.SmartRule
@@ -625,6 +626,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         stations = Core.stationStop()
     }
 
+    /**
+     * Shows a queue the core already accepted, leaving the station. The queue is applied before
+     * anything is awaited (so a song ending meanwhile can't advance the wrong queue), and a failed
+     * station stop doesn't undo it.
+     */
+    private suspend fun applyLeavingStation(q: QueueState) {
+        val had = station != null
+        station = null
+        applyQueue(q)
+        if (had) {
+            try {
+                stations = Core.stationStop()
+            } catch (_: CoreException) {
+            }
+        }
+    }
+
     /** With 3 or fewer songs left, adds more from the station (or starts one from what's playing). */
     private fun topUpRadio() {
         val q = queue
@@ -1077,8 +1095,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
         io {
             // A new list you chose; when it runs out, a new station grows from its last song.
-            stopStation()
-            applyQueue(Core.queueSet(tracks, start, shuffle))
+            val q = Core.queueSet(tracks, start, shuffle, remember = true)
+            applyLeavingStation(q)
             playCurrent()
         }
     }
@@ -1234,15 +1252,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     }
 
     /** Clears the queue; the snackbar offers Undo for a few seconds. */
+    /** Up next › Previous queues; null while closed. */
+    var previousQueues by mutableStateOf<Load<List<SavedQueue>>?>(null)
+
+    private var previousQueuesLoad = 0
+
+    fun openPreviousQueues() {
+        val token = ++previousQueuesLoad
+        previousQueues = Load.Loading
+        io {
+            val r: Load<List<SavedQueue>> = runCatching { Load.Ready(Core.queueHistory()) }.getOrElse { Load.Failed(it.message ?: "Couldn't load previous queues") }
+            // Closed (or opened again) meanwhile: drop this answer.
+            if (token == previousQueuesLoad && previousQueues != null) previousQueues = r
+        }
+    }
+
+    fun closePreviousQueues() {
+        previousQueuesLoad++
+        previousQueues = null
+    }
+
+    /** Plays a previous queue from the song that was playing; the current queue is kept in its place. */
+    fun restorePreviousQueue(index: Int, saved: SavedQueue) {
+        closePreviousQueues()
+        if (!notInRoom("Restoring a queue")) return
+        io {
+            val q = Core.queueRestore(index, saved.savedAt)
+            applyLeavingStation(q)
+            playCurrent()
+            say("Previous queue restored")
+        }
+    }
+
+    fun dedupeQueue() {
+        if (!notInRoom("Changing the queue")) return
+        io {
+            val (q, removed) = Core.queueDedupe()
+            applyQueue(q)
+            say(if (removed == 0) "No repeats in the queue" else "Removed $removed repeat${if (removed == 1) "" else "s"}")
+        }
+    }
+
     fun clearQueue() {
         if (!notInRoom("Clearing the queue")) return
         val before = queue
         if (before.tracks.isEmpty()) return
         val at = player?.position ?: 0f
         io {
-            stopStation()
+            val q = Core.queueClear(remember = true)
             player?.pause()
-            applyQueue(Core.queueClear())
+            applyLeavingStation(q)
             val undo: () -> Unit = {
                 io {
                     applyQueue(Core.queueSet(before.tracks, before.position.coerceAtLeast(0), shuffle = false))
