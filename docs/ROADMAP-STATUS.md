@@ -120,4 +120,4 @@ Each feature lands as its own PR; this list is updated with every merge.
 | Feature | Outline | PR | Status |
 |---|---|---|---|
 | Queue history: restore a previous queue, remove duplicates | 3.5 | [#15](https://github.com/foulfoxhacks/betteryts-music/pull/15) | done |
-| Library sorting: title, artist, most played, last played | 3.7 | (this PR) | in review |
+| Library sorting: title, artist, most played, last played | 3.7 | [#16](https://github.com/foulfoxhacks/betteryts-music/pull/16) | in review |
