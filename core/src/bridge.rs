@@ -78,6 +78,7 @@ fn library_view(lib: &crate::library::Library) -> Result<Value, CoreError> {
 		o.remove("listening");
 		o.remove("features");
 		o.remove("queues");
+		o.remove("queueStamp");
 	}
 	Ok(v)
 }

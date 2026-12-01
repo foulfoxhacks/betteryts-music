@@ -149,6 +149,8 @@ pub struct Library {
 	pub features: std::collections::HashMap<String, crate::analysis::Features>,
 	/// Queues you moved away from, newest first.
 	pub queues: Vec<SavedQueue>,
+	/// The newest `saved_at` ever given, so a removed entry's value is never reused.
+	pub queue_stamp: u64,
 }
 
 pub const MAX_FEATURES: usize = 5000;
@@ -537,7 +539,8 @@ impl Library {
 		let same = |q: &SavedQueue| q.tracks.len() == tracks.len() && q.tracks.iter().zip(&tracks).all(|(a, b)| a.id == b.id);
 		self.queues.retain(|q| !same(q));
 		// Later than every kept entry, so `saved_at` names exactly one queue.
-		let saved_at = self.queues.iter().map(|q| q.saved_at + 1).max().unwrap_or(0).max(at);
+		let saved_at = at.max(self.queue_stamp + 1);
+		self.queue_stamp = saved_at;
 		self.queues.insert(0, SavedQueue { tracks, position: position - start, saved_at });
 		self.queues.truncate(MAX_QUEUES);
 		true
@@ -812,8 +815,10 @@ mod tests {
 		assert_eq!(q.tracks.len(), MAX_SAVED_QUEUE_TRACKS);
 		assert_eq!(q.tracks[q.position].id, "s900");
 		assert_eq!(l.take_queue(0).map(|q| q.saved_at), Some(99));
+		l.remember_queue(vec![t("e")], 0, 50);
+		assert_eq!(l.queues[0].saved_at, 100, "a clock that went back doesn't reuse a removed entry's value");
 		assert!(l.take_queue(50).is_none());
-		assert_eq!(l.queues.len(), MAX_QUEUES - 1);
+		assert_eq!(l.queues.len(), MAX_QUEUES);
 	}
 
 	#[test]

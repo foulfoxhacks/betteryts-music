@@ -626,11 +626,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         stations = Core.stationStop()
     }
 
-    /** Leaves the station after a queue change the core already accepted; a failure here mustn't undo it. */
-    private suspend fun leaveStation() {
-        try {
-            stopStation()
-        } catch (_: CoreException) {
+    /**
+     * Shows a queue the core already accepted, leaving the station. The queue is applied before
+     * anything is awaited (so a song ending meanwhile can't advance the wrong queue), and a failed
+     * station stop doesn't undo it.
+     */
+    private suspend fun applyLeavingStation(q: QueueState) {
+        val had = station != null
+        station = null
+        applyQueue(q)
+        if (had) {
+            try {
+                stations = Core.stationStop()
+            } catch (_: CoreException) {
+            }
         }
     }
 
@@ -1087,8 +1096,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         io {
             // A new list you chose; when it runs out, a new station grows from its last song.
             val q = Core.queueSet(tracks, start, shuffle, remember = true)
-            leaveStation()
-            applyQueue(q)
+            applyLeavingStation(q)
             playCurrent()
         }
     }
@@ -1270,8 +1278,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         if (!notInRoom("Restoring a queue")) return
         io {
             val q = Core.queueRestore(index, saved.savedAt)
-            leaveStation()
-            applyQueue(q)
+            applyLeavingStation(q)
             playCurrent()
             say("Previous queue restored")
         }
@@ -1293,9 +1300,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         val at = player?.position ?: 0f
         io {
             val q = Core.queueClear(remember = true)
-            leaveStation()
             player?.pause()
-            applyQueue(q)
+            applyLeavingStation(q)
             val undo: () -> Unit = {
                 io {
                     applyQueue(Core.queueSet(before.tracks, before.position.coerceAtLeast(0), shuffle = false))
