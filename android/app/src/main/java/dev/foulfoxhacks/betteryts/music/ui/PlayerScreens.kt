@@ -416,7 +416,7 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntS
                     val active = i == current
                     Text(
                         row.text.ifBlank { "♪" },
-                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceAtLeast(0f)) }.padding(horizontal = 16.dp, vertical = 5.dp),
+                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceIn(0f, ((track.durationSeconds?.toFloat() ?: Float.MAX_VALUE) - 1f).coerceAtLeast(0f))) }.padding(horizontal = 16.dp, vertical = 5.dp),
                         color = when {
                             active -> Brand.Gold
                             i < current -> Brand.Muted.copy(alpha = 0.6f)
@@ -450,7 +450,7 @@ private fun LyricsAutoScroll(vm: AppViewModel, player: PlayerController, track: 
     if (lines.isEmpty()) return
     val offset = vm.lyricsOffset(track.id)
     val times = remember(lines) { lines.map { it.time } }
-    LaunchedEffect(times, offset) {
+    LaunchedEffect(line, times, offset) {
         while (true) {
             line.intValue = currentLyric(times, player.livePosition() - offset + LYRICS_LEAD)
             delay(60)
