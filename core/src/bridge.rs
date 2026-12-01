@@ -16,7 +16,7 @@ use crate::model::{Artist, Track};
 use crate::queue::Queue;
 use crate::plugins::SettingsStore;
 use crate::stations::{Station, StationStore};
-use crate::{google, links, plugins, queue, radio};
+use crate::{google, links, plugins, radio};
 
 struct State {
 	api: Api,
@@ -77,6 +77,7 @@ fn library_view(lib: &crate::library::Library) -> Result<Value, CoreError> {
 		o.remove("stats");
 		o.remove("listening");
 		o.remove("features");
+		o.remove("queues");
 	}
 	Ok(v)
 }
@@ -134,6 +135,15 @@ fn stations_view(s: &State) -> Result<Value, CoreError> {
 		"saved": to_value(v(&all.saved))?,
 		"recent": to_value(v(&all.recent))?,
 	}))
+}
+
+/// Keeps the current queue in "Previous queues" before it's replaced or cleared.
+fn remember_queue(s: &mut State) -> Result<(), CoreError> {
+	let v = s.queue.view();
+	if s.store.lib.remember_queue(v.tracks, v.position.max(0) as usize, Store::now()) {
+		s.store.save()?;
+	}
+	Ok(())
 }
 
 fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
@@ -274,7 +284,14 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			let tracks: Vec<Track> = arg(a, "tracks")?;
 			let start: usize = arg::<Option<usize>>(a, "start")?.unwrap_or(0);
 			let shuffle: bool = arg::<Option<bool>>(a, "shuffle")?.unwrap_or(false);
-			queue_op(|q| q.set(tracks, start, shuffle))
+			let remember = arg::<Option<bool>>(a, "remember")?.unwrap_or(false);
+			with_state(|s| {
+				if remember {
+					remember_queue(s)?;
+				}
+				s.queue.set(tracks, start, shuffle);
+				to_value(s.queue.view())
+			})
 		}
 		"queue.next" => {
 			let user = arg::<Option<bool>>(a, "user")?.unwrap_or(true);
@@ -330,7 +347,38 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"queue.repeat" => queue_op(|q| {
 			q.cycle_repeat();
 		}),
-		"queue.clear" => queue_op(queue::Queue::clear),
+		"queue.clear" => {
+			let remember = arg::<Option<bool>>(a, "remember")?.unwrap_or(false);
+			with_state(|s| {
+				if remember {
+					remember_queue(s)?;
+				}
+				s.queue.clear();
+				to_value(s.queue.view())
+			})
+		}
+		"queue.dedupe" => with_state(|s| {
+			let removed = s.queue.dedupe();
+			let mut v = to_value(s.queue.view())?;
+			v["removed"] = json!(removed);
+			Ok(v)
+		}),
+		// Previous queues: summaries only, so the reply stays small.
+		"queue.history" => with_state(|s| {
+			let list: Vec<Value> = s.store.lib.queues.iter().map(|q| json!({ "savedAt": q.saved_at, "count": q.tracks.len(), "current": q.tracks.get(q.position), "tracks": q.tracks.iter().take(4).collect::<Vec<_>>() })).collect();
+			Ok(json!(list))
+		}),
+		// Plays a previous queue again; the queue it replaces is kept, so this can be undone.
+		"queue.restore" => {
+			let index: usize = arg(a, "index")?;
+			with_state(|s| {
+				let saved = s.store.lib.take_queue(index).ok_or_else(|| CoreError::invalid("That queue isn't saved anymore"))?;
+				remember_queue(s)?;
+				s.queue.set(saved.tracks, saved.position, false);
+				s.store.save()?;
+				to_value(s.queue.view())
+			})
+		}
 
 		// ---- library ----
 		"library.get" => with_state(|s| library_view(&s.store.lib)),
@@ -863,6 +911,19 @@ mod tests {
 		assert_eq!(lib["data"]["playlists"][0]["tracks"].as_array().unwrap().len(), 2);
 		assert_eq!(lib["data"]["history"][0]["id"], "bbbbbbbbbbb", "history entries are flattened tracks");
 
+		// Previous queues: replacing with `remember` keeps the old one, restore swaps them back.
+		call("queue.set", json!({ "tracks": [track("aaaaaaaaaaa"), track("aaaaaaaaaaa"), track("bbbbbbbbbbb")], "start": 0 }));
+		assert_eq!(call("queue.dedupe", json!({}))["data"]["removed"], 1);
+		call("queue.set", json!({ "tracks": [track("ccccccccccc")], "remember": true }));
+		let h = call("queue.history", json!({}));
+		assert_eq!(h["data"][0]["count"], 2);
+		assert_eq!(h["data"][0]["current"]["id"], "aaaaaaaaaaa");
+		assert!(call("library.get", json!({}))["data"].get("queues").is_none(), "saved queues stay in the core");
+		assert_eq!(call("queue.restore", json!({ "index": 0 }))["data"]["current"]["id"], "aaaaaaaaaaa");
+		assert_eq!(call("queue.history", json!({}))["data"][0]["current"]["id"], "ccccccccccc");
+		call("queue.clear", json!({ "remember": true }));
+		assert_eq!(call("queue.history", json!({}))["data"][0]["count"], 2);
+		assert_eq!(call("queue.restore", json!({ "index": 9 }))["ok"], false);
 		let bad = call("queue.jump", json!({}));
 		assert_eq!(bad["ok"], false);
 		assert!(bad["error"].as_str().unwrap().contains("position"));

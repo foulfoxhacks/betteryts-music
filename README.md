@@ -21,7 +21,7 @@ packages, attached to the run with SHA-256 checksums.
 - **Rust core** (`core/`). Everything that isn't UI: HTTP (ureq + rustls, no OpenSSL),
   mapping YouTube results into songs/artists/playlists, turning
   "Artist - Song (Official Video)" into a song and an artist, the queue (shuffle that keeps
-  history, repeat all/one, play next, reorder) and the library (favourites, history, playlists,
+  history, repeat all/one, play next, reorder, remove repeats, the last 10 queues to go back to) and the library (favourites, history, playlists,
   followed artists) saved atomically as JSON in app storage. Unit-tested on the desktop.
 - **One JNI call.** Kotlin calls `Core.call(method, json)` and gets `{"ok":…,"data"|"error":…}`
   back. The methods are listed in `core/src/bridge.rs`.

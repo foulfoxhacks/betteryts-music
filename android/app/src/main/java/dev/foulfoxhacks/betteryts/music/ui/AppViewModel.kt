@@ -22,6 +22,7 @@ import dev.foulfoxhacks.betteryts.music.core.Item
 import dev.foulfoxhacks.betteryts.music.core.Library
 import dev.foulfoxhacks.betteryts.music.core.Link
 import dev.foulfoxhacks.betteryts.music.core.QueueState
+import dev.foulfoxhacks.betteryts.music.core.SavedQueue
 import dev.foulfoxhacks.betteryts.music.core.Repeat
 import dev.foulfoxhacks.betteryts.music.core.SmartPlaylist
 import dev.foulfoxhacks.betteryts.music.core.SmartRule
@@ -1078,7 +1079,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         io {
             // A new list you chose; when it runs out, a new station grows from its last song.
             stopStation()
-            applyQueue(Core.queueSet(tracks, start, shuffle))
+            applyQueue(Core.queueSet(tracks, start, shuffle, remember = true))
             playCurrent()
         }
     }
@@ -1234,6 +1235,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     }
 
     /** Clears the queue; the snackbar offers Undo for a few seconds. */
+    /** Up next › Previous queues; null while closed. */
+    var previousQueues by mutableStateOf<Load<List<SavedQueue>>?>(null)
+
+    fun openPreviousQueues() {
+        previousQueues = Load.Loading
+        io { previousQueues = runCatching { Load.Ready(Core.queueHistory()) }.getOrElse { Load.Failed(it.message ?: "Couldn't load previous queues") } }
+    }
+
+    /** Plays a previous queue from the song that was playing; the current queue is kept in its place. */
+    fun restorePreviousQueue(index: Int) {
+        previousQueues = null
+        if (!notInRoom("Restoring a queue")) return
+        io {
+            stopStation()
+            applyQueue(Core.queueRestore(index))
+            playCurrent()
+            say("Previous queue restored")
+        }
+    }
+
+    fun dedupeQueue() {
+        if (!notInRoom("Changing the queue")) return
+        io {
+            val (q, removed) = Core.queueDedupe()
+            applyQueue(q)
+            say(if (removed == 0) "No repeats in the queue" else "Removed $removed repeat${if (removed == 1) "" else "s"}")
+        }
+    }
+
     fun clearQueue() {
         if (!notInRoom("Clearing the queue")) return
         val before = queue
@@ -1242,7 +1272,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         io {
             stopStation()
             player?.pause()
-            applyQueue(Core.queueClear())
+            applyQueue(Core.queueClear(remember = true))
             val undo: () -> Unit = {
                 io {
                     applyQueue(Core.queueSet(before.tracks, before.position.coerceAtLeast(0), shuffle = false))

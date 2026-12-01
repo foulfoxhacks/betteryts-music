@@ -111,6 +111,20 @@ pub struct SavedSmart {
 	pub rule: crate::smart::Rule,
 }
 
+/// A queue you replaced or cleared, so it can come back from "Previous queues". Phone only.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQueue {
+	pub tracks: Vec<Track>,
+	/// The song that was playing, as an index into `tracks`.
+	pub position: usize,
+	pub saved_at: u64,
+}
+
+pub const MAX_QUEUES: usize = 10;
+/// Songs kept per saved queue: a window around the song that was playing.
+pub const MAX_SAVED_QUEUE_TRACKS: usize = 300;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Library {
@@ -132,6 +146,8 @@ pub struct Library {
 	pub disliked: Vec<Track>,
 	/// Tempo/key/energy of analysed songs (songs on the device), by track ID.
 	pub features: std::collections::HashMap<String, crate::analysis::Features>,
+	/// Queues you moved away from, newest first.
+	pub queues: Vec<SavedQueue>,
 }
 
 pub const MAX_FEATURES: usize = 5000;
@@ -509,6 +525,26 @@ impl Library {
 		self.smart.len() != before
 	}
 
+	/// Keeps a queue you're leaving. The same list again moves to the top instead of repeating.
+	pub fn remember_queue(&mut self, tracks: Vec<Track>, position: usize, at: u64) -> bool {
+		if tracks.is_empty() {
+			return false;
+		}
+		let position = position.min(tracks.len() - 1);
+		let start = position.saturating_sub(MAX_SAVED_QUEUE_TRACKS / 2).min(tracks.len().saturating_sub(MAX_SAVED_QUEUE_TRACKS));
+		let tracks: Vec<Track> = tracks.into_iter().skip(start).take(MAX_SAVED_QUEUE_TRACKS).collect();
+		let same = |q: &SavedQueue| q.tracks.len() == tracks.len() && q.tracks.iter().zip(&tracks).all(|(a, b)| a.id == b.id);
+		self.queues.retain(|q| !same(q));
+		self.queues.insert(0, SavedQueue { tracks, position: position - start, saved_at: at });
+		self.queues.truncate(MAX_QUEUES);
+		true
+	}
+
+	/// Takes a saved queue out of the list, to play it again.
+	pub fn take_queue(&mut self, index: usize) -> Option<SavedQueue> {
+		(index < self.queues.len()).then(|| self.queues.remove(index))
+	}
+
 	pub fn is_following(&self, id: &str) -> bool {
 		self.followed.iter().any(|a| a.id == id || a.handle.as_deref() == Some(id))
 	}
@@ -748,6 +784,31 @@ mod tests {
 		assert_eq!(l.favorites.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a", "b"], "keeps the list's order on top");
 		assert!(l.toggle_dislike(t("c")));
 		assert!(!l.toggle_dislike(t("c")));
+	}
+
+	#[test]
+	fn previous_queues_are_bounded_and_deduplicated() {
+		let mut l = Library::default();
+		assert!(!l.remember_queue(vec![], 0, 1));
+		assert!(l.remember_queue(vec![t("a"), t("b")], 5, 1));
+		assert_eq!(l.queues[0].position, 1, "position is clamped");
+		l.remember_queue(vec![t("c")], 0, 2);
+		l.remember_queue(vec![t("a"), t("b")], 0, 3);
+		assert_eq!(l.queues.len(), 2, "the same list moves to the top");
+		assert_eq!((l.queues[0].saved_at, l.queues[0].position), (3, 0));
+		for i in 0..20 {
+			l.remember_queue(vec![t(&format!("x{i}"))], 0, 10 + i);
+		}
+		assert_eq!(l.queues.len(), MAX_QUEUES);
+		// A long queue keeps a window around the song that was playing.
+		let long: Vec<Track> = (0..1000).map(|i| t(&format!("s{i}"))).collect();
+		l.remember_queue(long, 900, 99);
+		let q = &l.queues[0];
+		assert_eq!(q.tracks.len(), MAX_SAVED_QUEUE_TRACKS);
+		assert_eq!(q.tracks[q.position].id, "s900");
+		assert_eq!(l.take_queue(0).map(|q| q.saved_at), Some(99));
+		assert!(l.take_queue(50).is_none());
+		assert_eq!(l.queues.len(), MAX_QUEUES - 1);
 	}
 
 	#[test]

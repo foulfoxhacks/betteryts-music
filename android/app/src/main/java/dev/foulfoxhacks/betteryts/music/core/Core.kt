@@ -80,7 +80,8 @@ object Core {
     private suspend fun queue(method: String, args: JSONObject = JSONObject()) = QueueState.from(obj("queue.$method", args))
 
     suspend fun queueGet() = queue("get")
-    suspend fun queueSet(tracks: List<Track>, start: Int, shuffle: Boolean) = queue("set", args("tracks" to Track.array(tracks), "start" to start, "shuffle" to shuffle))
+    /** `remember` keeps the queue being replaced in "Previous queues". */
+    suspend fun queueSet(tracks: List<Track>, start: Int, shuffle: Boolean, remember: Boolean = false) = queue("set", args("tracks" to Track.array(tracks), "start" to start, "shuffle" to shuffle, "remember" to remember))
     suspend fun queueNext(user: Boolean) = queue("next", args("user" to user))
     suspend fun queuePrevious() = queue("previous")
     suspend fun queueJump(position: Int) = queue("jump", args("position" to position))
@@ -91,7 +92,12 @@ object Core {
     suspend fun queueMove(from: Int, to: Int) = queue("move", args("from" to from, "to" to to))
     suspend fun queueShuffle() = queue("shuffle")
     suspend fun queueRepeat() = queue("repeat")
-    suspend fun queueClear() = queue("clear")
+    suspend fun queueClear(remember: Boolean = false) = queue("clear", args("remember" to remember))
+
+    /** Removes repeats of songs; returns the queue and how many were removed. */
+    suspend fun queueDedupe(): Pair<QueueState, Int> = obj("queue.dedupe").let { QueueState.from(it) to it.optInt("removed") }
+    suspend fun queueHistory(): List<SavedQueue> = (request("queue.history") as? org.json.JSONArray).mapObjects(SavedQueue::from)
+    suspend fun queueRestore(index: Int) = queue("restore", args("index" to index))
 
     // ---- library ----
     suspend fun library() = Library.from(obj("library.get"))
