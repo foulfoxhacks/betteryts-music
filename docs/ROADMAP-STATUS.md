@@ -72,7 +72,9 @@ sideload updater (`update/Updater.kt`).
 - **Exists:** tabs All / Songs / Playlists / Artists / On this phone / History / Insights with a
   filter box (`ui/LibraryScreen.kt`); playlist bulk edit: multi-remove, add many, dedupe, merge,
   duplicate, reorder (`library.rs`); pins; dislikes.
-- **Missing:** sort by title/artist/date added/plays; playlist descriptions, folders, custom
+- **Done since the audit:** Songs sort by date liked, title, artist, most played or last played
+  (play counts come from the core, `smart.rs` `sort_tracks`).
+- **Missing:** playlist descriptions, folders, custom
   artwork and sharing; a library-wide duplicates view; albums as a library item.
 
 ## 3.8 Smart playlists
@@ -118,3 +120,4 @@ Each feature lands as its own PR; this list is updated with every merge.
 | Feature | Outline | PR | Status |
 |---|---|---|---|
 | Queue history: restore a previous queue, remove duplicates | 3.5 | [#15](https://github.com/foulfoxhacks/betteryts-music/pull/15) | done |
+| Library sorting: title, artist, most played, last played | 3.7 | (this PR) | in review |

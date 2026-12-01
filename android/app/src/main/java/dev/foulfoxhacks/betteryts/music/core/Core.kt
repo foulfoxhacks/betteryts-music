@@ -99,6 +99,10 @@ object Core {
     suspend fun queueHistory(): List<SavedQueue> = (request("queue.history") as? org.json.JSONArray).mapObjects(SavedQueue::from)
     suspend fun queueRestore(index: Int, savedAt: Long) = queue("restore", args("index" to index, "savedAt" to savedAt))
 
+    /** Sorts songs in the core, which has the play counts: natural, title, artist, mostPlayed, recentlyPlayed… */
+    suspend fun sortTracks(tracks: List<Track>, sort: String): List<Track> =
+        Track.list(request("library.sort", args("tracks" to Track.array(tracks), "sort" to sort)) as? org.json.JSONArray)
+
     // ---- library ----
     suspend fun library() = Library.from(obj("library.get"))
 

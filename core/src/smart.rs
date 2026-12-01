@@ -88,8 +88,6 @@ struct Candidate {
 }
 
 fn pool(lib: &Library, source: Source) -> Vec<Candidate> {
-	let stats: HashMap<&str, (u32, u64)> = lib.stats.iter().map(|s| (s.track.id.as_str(), (s.count, s.last_played))).collect();
-	let heard_at: HashMap<&str, u64> = lib.history.iter().map(|h| (h.track.id.as_str(), h.played_at)).collect();
 	let favorites = || lib.favorites.iter();
 	let history = || lib.history.iter().map(|h| &h.track);
 	let playlists = || lib.playlists.iter().flat_map(|p| p.tracks.iter());
@@ -104,6 +102,13 @@ fn pool(lib: &Library, source: Source) -> Vec<Candidate> {
 		}
 		Source::All => favorites().chain(history()).chain(playlists()).chain(lib.stats.iter().map(|s| &s.track)).collect(),
 	};
+	candidates(lib, tracks)
+}
+
+/// Tracks with their plays and last play, deduplicated, in the given order.
+fn candidates<'a>(lib: &Library, tracks: impl IntoIterator<Item = &'a Track>) -> Vec<Candidate> {
+	let stats: HashMap<&str, (u32, u64)> = lib.stats.iter().map(|s| (s.track.id.as_str(), (s.count, s.last_played))).collect();
+	let heard_at: HashMap<&str, u64> = lib.history.iter().map(|h| (h.track.id.as_str(), h.played_at)).collect();
 	let mut seen = HashSet::new();
 	tracks
 		.into_iter()
@@ -146,7 +151,20 @@ pub fn evaluate(lib: &Library, rule: &Rule, now: u64) -> Vec<Track> {
 				&& !(rule.exclude_device && c.track.id.starts_with("local:"))
 		})
 		.collect();
-	match rule.sort {
+	sort_candidates(&mut c, rule.sort);
+	c.into_iter().take(rule.limit as usize).map(|c| c.track).collect()
+}
+
+/// Sorts any list of songs (Library › Songs) by plays, last play, title, artist or length,
+/// using the play statistics that stay in the core. Repeats are dropped.
+pub fn sort_tracks(lib: &Library, tracks: &[Track], sort: Sort) -> Vec<Track> {
+	let mut c = candidates(lib, tracks);
+	sort_candidates(&mut c, sort);
+	c.into_iter().map(|c| c.track).collect()
+}
+
+fn sort_candidates(c: &mut [Candidate], sort: Sort) {
+	match sort {
 		Sort::Natural => c.sort_by_key(|c| c.order),
 		Sort::RecentlyPlayed => c.sort_by(|a, b| b.last_played.cmp(&a.last_played).then(a.order.cmp(&b.order))),
 		Sort::MostPlayed => c.sort_by(|a, b| b.plays.cmp(&a.plays).then(b.last_played.cmp(&a.last_played))),
@@ -156,7 +174,6 @@ pub fn evaluate(lib: &Library, rule: &Rule, now: u64) -> Vec<Track> {
 		Sort::Shortest => c.sort_by_key(|c| c.track.duration_seconds.unwrap_or(u32::MAX)),
 		Sort::Longest => c.sort_by(|a, b| b.track.duration_seconds.unwrap_or(0).cmp(&a.track.duration_seconds.unwrap_or(0))),
 	}
-	c.into_iter().take(rule.limit as usize).map(|c| c.track).collect()
 }
 
 /// The smart playlists every library has.
@@ -389,6 +406,20 @@ mod tests {
 		let listed = list(&l, now);
 		assert!(listed.iter().all(|s| s.count > 0 && s.built_in));
 		assert_eq!(listed.iter().find(|s| s.id == "most-played").unwrap().art.len(), 2, "one cover per artist");
+	}
+
+	#[test]
+	fn sorting_any_list_by_plays() {
+		let l = lib();
+		let list: Vec<Track> = l.favorites.iter().rev().cloned().chain(l.favorites.first().cloned()).collect();
+		let natural = sort_tracks(&l, &list, Sort::Natural);
+		assert_eq!(natural.len(), l.favorites.len(), "repeats are dropped");
+		assert_eq!(natural[0].id, list[0].id, "natural keeps the given order");
+		let most = sort_tracks(&l, &list, Sort::MostPlayed);
+		let plays = |t: &Track| l.plays_of(&t.id);
+		assert!(most.windows(2).all(|w| plays(&w[0]) >= plays(&w[1])));
+		let titles = sort_tracks(&l, &list, Sort::Title);
+		assert!(titles.windows(2).all(|w| w[0].title.to_lowercase() <= w[1].title.to_lowercase()));
 	}
 
 	#[test]
