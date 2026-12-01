@@ -179,7 +179,8 @@ fun App(vm: AppViewModel, player: PlayerController) {
             )
             // Device files have no video, and Song mode hides it: the cover art shows in its place
             // while the video keeps playing underneath (so playback, background play and PiP are unchanged).
-            if (current.isLocal || !vm.videoMode) {
+            // PiP always shows the video: the Song/Video switch isn't reachable there.
+            if (current.isLocal || (!pip && !vm.videoMode)) {
                 Box(Modifier.offset(x, y).size(w, h).background(Brand.Ink), contentAlignment = Alignment.Center) {
                     RemoteImage(current.largeArt, Modifier.fillMaxHeight().aspectRatio(1f))
                 }

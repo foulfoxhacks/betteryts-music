@@ -72,9 +72,15 @@ class PlayerController(context: Context) {
      */
     fun livePosition(now: Long = android.os.SystemClock.elapsedRealtime()): Float {
         val p = position
-        if (!playing || seeking || buffering) return p
-        return p + ((now - positionAt) / 1000f * speed).coerceIn(0f, 1f)
+        // Paused or buffering since the last report: hold where the estimate got to, not back at it.
+        if (!playing || seeking || buffering) return if (liveFrom == positionAt && !seeking) maxOf(p, lastLive) else p
+        lastLive = p + ((now - positionAt) / 1000f * speed).coerceIn(0f, 1f)
+        liveFrom = positionAt
+        return lastLive
     }
+
+    private var lastLive = 0f
+    private var liveFrom = -1L
     var duration by mutableFloatStateOf(0f)
         private set
     var currentId by mutableStateOf<String?>(null)
