@@ -374,9 +374,9 @@ private fun Bars(values: List<Int>) {
 private fun InsightsBody(vm: AppViewModel, i: Insights) {
     var confirmClear by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Worked out on this phone from what you play. Never uploaded, and not part of BetterYTS backups.", color = Brand.Muted, fontSize = 12.sp)
-        SwitchRow("Record listening stats", if (i.statsOff) "Off: plays, time and skips aren't counted. History still works." else "Plays, listening time and skips are counted here.", !i.statsOff) { vm.setStatsOff(!it) }
-        if (i.totalPlays == 0L && i.minutes == 0L) {
+        Text("Worked out on this phone from what you play. BetterYTS never uploads them, and they're not in BetterYTS backups (Android's own device backup may include app data).", color = Brand.Muted, fontSize = 12.sp)
+        SwitchRow("Record listening stats", if (vm.statsSwitchedOff) "Off: plays, time and skips aren't counted. History still works." else "Plays, listening time and skips are counted here.", !vm.statsSwitchedOff) { vm.setStatsOff(!it) }
+        if (i.totalPlays == 0L && i.minutes == 0L && i.skips == 0L) {
             EmptyNote("No stats yet", "Play some songs and your listening shows up here: top artists, minutes, streaks and when you listen.")
             return@Column
         }
@@ -428,8 +428,10 @@ private fun InsightsBody(vm: AppViewModel, i: Insights) {
         val tracks = i.topTracks.map { it.track }
         i.topTracks.forEachIndexed { n, t -> TrackRow(vm, t.track, onClick = { vm.playTracks(tracks, n) }, leading = "${t.plays}×") }
     }
+    if (i.skips > 0L) {
+        Text("${i.skips} skip${if (i.skips == 1L) "" else "s"} in all" + if (i.mostSkipped.isNotEmpty()) " · skipped most:" else "", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = Brand.Paper, fontWeight = FontWeight.Bold)
+    }
     if (i.mostSkipped.isNotEmpty()) {
-        Text("Skipped most · ${i.skips} skip${if (i.skips == 1L) "" else "s"} in all", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = Brand.Paper, fontWeight = FontWeight.Bold)
         val tracks = i.mostSkipped.map { it.track }
         i.mostSkipped.forEachIndexed { n, t -> TrackRow(vm, t.track, onClick = { vm.playTracks(tracks, n) }, leading = "${t.plays}×") }
     }

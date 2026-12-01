@@ -181,6 +181,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             settings = Core.settings()
             applyPlugins()
             library = Core.library()
+            statsSwitchedOff = library.statsOff
             queue = Core.queueGet()
             sync = Core.syncGet()
             restoreQueue()
@@ -1140,7 +1141,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         val skipped = queue.current
         if (skipped != null && (player?.position ?: 0f) < 30f) {
             stationFeedback(skipped, "skip")
-            if (byUser && !library.statsOff) {
+            if (byUser && !statsSwitchedOff) {
                 val day = java.time.LocalDate.now().toEpochDay()
                 io { runCatching { Core.skipped(skipped.id, day) } }
             }
@@ -1409,7 +1410,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
                 listenDay = today
             }
             // Time while stats are off is never counted, not even later.
-            if (!library.statsOff) listenSeconds += step
+            if (!statsSwitchedOff) listenSeconds += step
             if (playTrack?.id == id) playListened += step
         }
         if (listenSeconds >= 120f) flushListening(keep = true)
@@ -1637,17 +1638,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
     }
 
+    /**
+     * The stats switch as the user last set it. Kept apart from [library], which any older library
+     * reply can overwrite; set at start-up, on the switch (right away) and from the core's answer.
+     */
+    var statsSwitchedOff by mutableStateOf(false)
+        private set
+
     fun setStatsOff(off: Boolean) {
+        val was = statsSwitchedOff
+        statsSwitchedOff = off
         // Time listened before switching off still counts: reported first, in the same job.
         val pending = if (off) takeListening(keep = true) else null
         io {
             pending?.let { reportListening(it) }
-            applyStatsOff(off)
+            try {
+                applyStatsOff(off)
+            } catch (e: CoreException) {
+                statsSwitchedOff = was
+                throw e
+            }
         }
     }
 
     private suspend fun applyStatsOff(off: Boolean) {
         library = Core.setStatsOff(off)
+        statsSwitchedOff = library.statsOff
         message = if (off) "Listening stats are off" else "Listening stats are on"
         loadInsights()
     }
