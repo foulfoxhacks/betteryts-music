@@ -67,12 +67,19 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
     // re-run after each play (history changes). The list shows unsorted until the core answers.
     val byPlays = sort == "mostPlayed" || sort == "recentlyPlayed"
     val songsShown = tab == "songs" || tab == "all"
-    val songs by produceState(liked, liked, sort, songsShown, if (byPlays) lib.history else null) {
-        value = when {
-            sort == "title" -> liked.sortedBy { it.title.lowercase() }
-            sort == "artist" -> liked.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
-            byPlays && songsShown -> runCatching { Core.sortTracks(liked, sort) }.getOrDefault(liked)
+    val songs by produceState(liked, liked, sort, songsShown, if (byPlays) vm.playsRecorded else null) {
+        value = when (sort) {
+            "title" -> liked.sortedBy { it.title.lowercase() }
+            "artist" -> liked.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
             else -> liked
+        }
+        // Only the current filter's songs show while the core sorts; a superseded run is cancelled
+        // (CancellationException isn't caught here), so it can't overwrite a newer result.
+        if (byPlays && songsShown) {
+            try {
+                value = Core.sortTracks(liked, sort)
+            } catch (_: dev.foulfoxhacks.betteryts.music.core.CoreException) {
+            }
         }
     }
     val playlists = lib.playlists.filter { q.isEmpty() || it.name.contains(q, true) }.let { if (az) it.sortedBy { p -> p.name.lowercase() } else it }
