@@ -1,6 +1,8 @@
 package dev.foulfoxhacks.betteryts.music.ui
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import dev.foulfoxhacks.betteryts.music.core.Core
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
@@ -46,18 +48,40 @@ import dev.foulfoxhacks.betteryts.music.device.DeviceMusic
 import dev.foulfoxhacks.betteryts.music.ui.theme.Brand
 
 /** YouTube Music's library chips, plus History (theirs hides it in the account menu). */
+private val SONG_SORTS = listOf("natural" to "Recent", "title" to "A–Z", "artist" to "Artist", "mostPlayed" to "Most played", "recentlyPlayed" to "Last played")
+
 private val TABS = listOf("all" to "All", "songs" to "Songs", "playlists" to "Playlists", "artists" to "Artists", "device" to "On this phone", "history" to "History", "stats" to "Insights")
 
 @Composable
 fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
     val tab = vm.libraryTab
     var filter by rememberSaveable { mutableStateOf("") }
-    var az by rememberSaveable { mutableStateOf(false) }
+    var sort by rememberSaveable { mutableStateOf("natural") }
+    val az = sort != "natural"
     val lib = vm.library
     val q = filter.trim()
 
     fun Track.matches() = q.isEmpty() || title.contains(q, true) || artist.contains(q, true)
-    val songs = lib.favorites.filter { it.matches() }.let { if (az) it.sortedBy { t -> t.title.lowercase() } else it }
+    val liked = lib.favorites.filter { it.matches() }
+    // Play-count sorts run in the core, which has the counts, and only where songs show; they
+    // re-run after each play (history changes). The list shows unsorted until the core answers.
+    val byPlays = sort == "mostPlayed" || sort == "recentlyPlayed"
+    val songsShown = tab == "songs" || tab == "all"
+    val songs by produceState(liked, liked, sort, songsShown, if (byPlays) vm.playsRecorded else null) {
+        value = when (sort) {
+            "title" -> liked.sortedBy { it.title.lowercase() }
+            "artist" -> liked.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
+            else -> liked
+        }
+        // Only the current filter's songs show while the core sorts; a superseded run is cancelled
+        // (CancellationException isn't caught here), so it can't overwrite a newer result.
+        if (byPlays && songsShown) {
+            try {
+                value = Core.sortTracks(liked, sort)
+            } catch (_: dev.foulfoxhacks.betteryts.music.core.CoreException) {
+            }
+        }
+    }
     val playlists = lib.playlists.filter { q.isEmpty() || it.name.contains(q, true) }.let { if (az) it.sortedBy { p -> p.name.lowercase() } else it }
     val artists = lib.followed.filter { q.isEmpty() || it.name.contains(q, true) }.let { if (az) it.sortedBy { a -> a.name.lowercase() } else it }
     val history = lib.history.filter { it.matches() }
@@ -100,9 +124,12 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
                         ),
                     )
                     if (tab != "history") {
+                        // Songs sort five ways; playlists and artists by date or name.
+                        val order = if (tab == "songs" || tab == "all") SONG_SORTS else SONG_SORTS.take(2)
+                        val at = order.indexOfFirst { it.first == sort }
                         Text(
-                            if (az) "A–Z" else "Recent",
-                            Modifier.clickable { az = !az }.padding(horizontal = 12.dp, vertical = 14.dp),
+                            order.getOrNull(at)?.second ?: "A–Z",
+                            Modifier.clickable { sort = order[(at + 1).mod(order.size)].first }.padding(horizontal = 12.dp, vertical = 14.dp),
                             color = Brand.Gold,
                             fontWeight = FontWeight.Black,
                             fontSize = 12.sp,

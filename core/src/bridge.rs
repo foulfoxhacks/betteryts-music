@@ -466,6 +466,10 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 
 		// ---- smart playlists and insights (worked out on the phone) ----
+		"library.sort" => {
+			let (tracks, sort): (Vec<Track>, crate::smart::Sort) = (arg(a, "tracks")?, arg(a, "sort")?);
+			with_state(|s| to_value(crate::smart::sort_tracks(&s.store.lib, &tracks, sort)))
+		}
 		"smart.list" => with_state(|s| to_value(crate::smart::list(&s.store.lib, Store::now()))),
 		"smart.tracks" => {
 			let rule: Option<crate::smart::Rule> = arg(a, "rule")?;
@@ -941,6 +945,9 @@ mod tests {
 		call("queue.clear", json!({ "remember": true }));
 		assert_eq!(call("queue.history", json!({}))["data"][0]["count"], 2);
 		assert_eq!(call("queue.restore", json!({ "index": 9, "savedAt": 0 }))["ok"], false);
+		let sorted = call("library.sort", json!({ "tracks": [track("bbbbbbbbbbb"), { "id": "aaaaaaaaaaa", "title": "a", "artist": "Z" }], "sort": "title" }));
+		assert_eq!(sorted["data"][0]["id"], "aaaaaaaaaaa", "{sorted}");
+		assert_eq!(call("library.sort", json!({ "tracks": [], "sort": "sideways" }))["ok"], false);
 		let bad = call("queue.jump", json!({}));
 		assert_eq!(bad["ok"], false);
 		assert!(bad["error"].as_str().unwrap().contains("position"));
