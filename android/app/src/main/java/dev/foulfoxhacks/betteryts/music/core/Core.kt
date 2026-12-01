@@ -97,7 +97,7 @@ object Core {
     /** Removes repeats of songs; returns the queue and how many were removed. */
     suspend fun queueDedupe(): Pair<QueueState, Int> = obj("queue.dedupe").let { QueueState.from(it) to it.optInt("removed") }
     suspend fun queueHistory(): List<SavedQueue> = (request("queue.history") as? org.json.JSONArray).mapObjects(SavedQueue::from)
-    suspend fun queueRestore(index: Int) = queue("restore", args("index" to index))
+    suspend fun queueRestore(index: Int, savedAt: Long) = queue("restore", args("index" to index, "savedAt" to savedAt))
 
     // ---- library ----
     suspend fun library() = Library.from(obj("library.get"))

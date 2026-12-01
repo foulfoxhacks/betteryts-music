@@ -1238,18 +1238,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** Up next › Previous queues; null while closed. */
     var previousQueues by mutableStateOf<Load<List<SavedQueue>>?>(null)
 
+    private var previousQueuesLoad = 0
+
     fun openPreviousQueues() {
+        val token = ++previousQueuesLoad
         previousQueues = Load.Loading
-        io { previousQueues = runCatching { Load.Ready(Core.queueHistory()) }.getOrElse { Load.Failed(it.message ?: "Couldn't load previous queues") } }
+        io {
+            val r: Load<List<SavedQueue>> = runCatching { Load.Ready(Core.queueHistory()) }.getOrElse { Load.Failed(it.message ?: "Couldn't load previous queues") }
+            // Closed (or opened again) meanwhile: drop this answer.
+            if (token == previousQueuesLoad && previousQueues != null) previousQueues = r
+        }
+    }
+
+    fun closePreviousQueues() {
+        previousQueuesLoad++
+        previousQueues = null
     }
 
     /** Plays a previous queue from the song that was playing; the current queue is kept in its place. */
-    fun restorePreviousQueue(index: Int) {
-        previousQueues = null
+    fun restorePreviousQueue(index: Int, saved: SavedQueue) {
+        closePreviousQueues()
         if (!notInRoom("Restoring a queue")) return
         io {
             stopStation()
-            applyQueue(Core.queueRestore(index))
+            applyQueue(Core.queueRestore(index, saved.savedAt))
             playCurrent()
             say("Previous queue restored")
         }

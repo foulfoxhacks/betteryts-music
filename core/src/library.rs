@@ -111,7 +111,8 @@ pub struct SavedSmart {
 	pub rule: crate::smart::Rule,
 }
 
-/// A queue you replaced or cleared, so it can come back from "Previous queues". Phone only.
+/// A queue you replaced or cleared, so it can come back from "Previous queues".
+/// Not part of BetterYTS backups or sync.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedQueue {

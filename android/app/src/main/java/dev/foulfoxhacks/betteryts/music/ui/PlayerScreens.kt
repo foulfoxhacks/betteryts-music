@@ -191,15 +191,14 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
                 }
             }
         }
-        vm.previousQueues?.let { PreviousQueuesDialog(vm, it) }
     }
 }
 
 /** Up next › Previous queues: queues you replaced or cleared, newest first. */
 @Composable
-private fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxhacks.betteryts.music.core.SavedQueue>>) {
+fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxhacks.betteryts.music.core.SavedQueue>>) {
     androidx.compose.material3.AlertDialog(
-        onDismissRequest = { vm.previousQueues = null },
+        onDismissRequest = { vm.closePreviousQueues() },
         containerColor = Brand.Raised,
         title = { Text("Previous queues", color = Brand.Paper, fontWeight = FontWeight.Bold) },
         text = {
@@ -211,7 +210,7 @@ private fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxh
                 } else {
                     LazyColumn(Modifier.heightIn(max = 420.dp)) {
                         itemsIndexed(state.value) { i, sq ->
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { vm.restorePreviousQueue(i) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { vm.restorePreviousQueue(i, sq) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 RemoteImage(sq.current?.art, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
                                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                                     Text(sq.current?.title ?: "Queue", color = Brand.Paper, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -224,7 +223,7 @@ private fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxh
                 }
             }
         },
-        confirmButton = { androidx.compose.material3.TextButton(onClick = { vm.previousQueues = null }) { Text("Close", color = Brand.Muted) } },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = { vm.closePreviousQueues() }) { Text("Close", color = Brand.Muted) } },
     )
 }
 

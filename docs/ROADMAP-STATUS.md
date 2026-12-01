@@ -57,7 +57,8 @@ sideload updater (`update/Updater.kt`).
 
 - **Exists:** play next, add, remove, reorder, shuffle that keeps history (`queue.rs`, tested),
   save queue as playlist, persistence across restarts (`AppViewModel.saveQueue/restoreQueue`).
-- **Missing:** restore a previous queue / queue history; removing duplicates from the queue.
+- **Done since the audit:** Previous queues (last 10 replaced or cleared queues, from Up next or
+  Library › History) and Remove repeats (#15).
 
 ## 3.6 Lyrics
 
@@ -116,4 +117,4 @@ Each feature lands as its own PR; this list is updated with every merge.
 
 | Feature | Outline | PR | Status |
 |---|---|---|---|
-| Queue history: restore a previous queue, remove duplicates | 3.5 | — | in progress |
+| Queue history: restore a previous queue, remove duplicates | 3.5 | [#15](https://github.com/foulfoxhacks/betteryts-music/pull/15) | done |
