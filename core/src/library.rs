@@ -64,6 +64,19 @@ pub struct PlayStat {
 	/// Seconds actually listened (reported by the app as songs stop), not the song's length.
 	#[serde(default)]
 	pub seconds: u64,
+	/// Times you skipped it in its first 30 seconds.
+	#[serde(default)]
+	pub skips: u32,
+}
+
+/// One local day of listening.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DayStat {
+	pub day: u32,
+	pub seconds: u64,
+	pub plays: u32,
+	pub skips: u32,
 }
 
 /// When listening happens, for local insights: plays per local hour, and the local days with any plays.
@@ -74,6 +87,28 @@ pub struct Listening {
 	/// Local epoch days (days since 1970-01-01 in the phone's time zone), ascending, unique.
 	pub days: Vec<u32>,
 	pub seconds: u64,
+	/// Per local day, ascending, the last `MAX_DAYS`.
+	pub daily: Vec<DayStat>,
+	pub skips: u64,
+}
+
+impl Listening {
+	/// The day's entry, added if new; None for a day older than everything kept.
+	fn day_mut(&mut self, day: u32) -> Option<&mut DayStat> {
+		let i = match self.daily.binary_search_by_key(&day, |d| d.day) {
+			Ok(i) => i,
+			Err(0) if self.daily.len() >= MAX_DAYS => return None,
+			Err(mut i) => {
+				if self.daily.len() >= MAX_DAYS {
+					self.daily.remove(0);
+					i -= 1;
+				}
+				self.daily.insert(i, DayStat { day, ..Default::default() });
+				i
+			}
+		};
+		self.daily.get_mut(i)
+	}
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -145,6 +180,8 @@ pub struct Library {
 	pub world_sends: Vec<WorldSend>,
 	/// Songs you disliked: never played by stations, skipped in the queue when that's on.
 	pub disliked: Vec<Track>,
+	/// Listening statistics are switched off: plays, time and skips aren't recorded.
+	pub stats_off: bool,
 	/// Tempo/key/energy of analysed songs (songs on the device), by track ID.
 	pub features: std::collections::HashMap<String, crate::analysis::Features>,
 	/// Queues you moved away from, newest first.
@@ -297,6 +334,9 @@ impl Library {
 	/// Counts a play. `hour` (0–23) and `day` (local epoch day) come from the phone, which knows its
 	/// time zone; without them only the count is kept.
 	pub fn record_play(&mut self, track: &Track, at: u64, hour: Option<u32>, day: Option<u32>) {
+		if self.stats_off {
+			return;
+		}
 		if let Some(s) = self.stats.iter_mut().find(|s| s.track.id == track.id) {
 			s.count = s.count.saturating_add(1);
 			s.last_played = at;
@@ -308,10 +348,13 @@ impl Library {
 					self.stats.swap_remove(i);
 				}
 			}
-			self.stats.push(PlayStat { track: track.clone(), count: 1, first_played: at, last_played: at, seconds: 0 });
+			self.stats.push(PlayStat { track: track.clone(), count: 1, first_played: at, last_played: at, seconds: 0, skips: 0 });
 		}
 		if let Some(h) = hour.filter(|h| *h < 24) {
 			self.listening.hours[h as usize] = self.listening.hours[h as usize].saturating_add(1);
+		}
+		if let Some(ds) = day.and_then(|d| self.listening.day_mut(d)) {
+			ds.plays = ds.plays.saturating_add(1);
 		}
 		if let Some(d) = day {
 			if let Err(i) = self.listening.days.binary_search(&d) {
@@ -324,11 +367,31 @@ impl Library {
 	}
 
 	/// Adds listened time for a track (capped per report, so a stuck player can't inflate it).
-	pub fn add_listened(&mut self, id: &str, seconds: u64) {
+	pub fn add_listened(&mut self, id: &str, seconds: u64, day: Option<u32>) {
+		if self.stats_off {
+			return;
+		}
 		let secs = seconds.min(6 * 3600);
+		if let Some(ds) = day.and_then(|d| self.listening.day_mut(d)) {
+			ds.seconds = ds.seconds.saturating_add(secs);
+		}
 		self.listening.seconds = self.listening.seconds.saturating_add(secs);
 		if let Some(s) = self.stats.iter_mut().find(|s| s.track.id == id) {
 			s.seconds = s.seconds.saturating_add(secs);
+		}
+	}
+
+	/// A song skipped early (the app decides what counts as a skip).
+	pub fn record_skip(&mut self, id: &str, day: Option<u32>) {
+		if self.stats_off {
+			return;
+		}
+		self.listening.skips = self.listening.skips.saturating_add(1);
+		if let Some(ds) = day.and_then(|d| self.listening.day_mut(d)) {
+			ds.skips = ds.skips.saturating_add(1);
+		}
+		if let Some(s) = self.stats.iter_mut().find(|s| s.track.id == id) {
+			s.skips = s.skips.saturating_add(1);
 		}
 	}
 
@@ -819,6 +882,30 @@ mod tests {
 		assert_eq!(l.queues[0].saved_at, 100, "a clock that went back doesn't reuse a removed entry's value");
 		assert!(l.take_queue(50).is_none());
 		assert_eq!(l.queues.len(), MAX_QUEUES);
+	}
+
+	#[test]
+	fn daily_listening_skips_and_the_off_switch() {
+		let mut l = Library::default();
+		l.record_play(&t("a"), 1, Some(9), Some(20));
+		l.add_listened("a", 120, Some(20));
+		l.add_listened("a", 60, Some(21));
+		l.record_skip("a", Some(21));
+		assert_eq!(l.listening.daily, vec![DayStat { day: 20, seconds: 120, plays: 1, skips: 0 }, DayStat { day: 21, seconds: 60, plays: 0, skips: 1 }]);
+		assert_eq!((l.stats[0].skips, l.listening.skips, l.listening.seconds), (1, 1, 180));
+		for d in 100..100 + MAX_DAYS as u32 + 5 {
+			l.add_listened("a", 1, Some(d));
+		}
+		assert_eq!(l.listening.daily.len(), MAX_DAYS);
+		assert_eq!(l.listening.daily.last().map(|d| d.day), Some(104 + MAX_DAYS as u32));
+		l.add_listened("a", 1, Some(3));
+		assert_eq!(l.listening.daily.len(), MAX_DAYS, "a day older than everything kept is dropped");
+		l.stats_off = true;
+		let before = l.clone();
+		l.record_play(&t("b"), 2, Some(9), Some(900));
+		l.add_listened("a", 50, Some(900));
+		l.record_skip("a", Some(900));
+		assert_eq!(l, before, "nothing is recorded while stats are off");
 	}
 
 	#[test]

@@ -94,6 +94,9 @@ data class SmartPlaylist(
 
 data class TopTrack(val track: Track, val plays: Int)
 
+/** This calendar year so far; [busiestMonth] is 1–12. */
+data class YearSummary(val year: Int = 0, val minutes: Long = 0, val plays: Long = 0, val daysActive: Int = 0, val busiestMonth: Int? = null)
+
 data class Insights(
     val totalPlays: Long = 0,
     val distinctTracks: Int = 0,
@@ -108,6 +111,17 @@ data class Insights(
     val longestStreak: Int = 0,
     val daysActive: Int = 0,
     val since: Long? = null,
+    val minutesToday: Long = 0,
+    val minutesWeek: Long = 0,
+    val minutesMonth: Long = 0,
+    val minutesYear: Long = 0,
+    /** Minutes per day, last 30 days, oldest first. */
+    val last30: List<Long> = emptyList(),
+    val skips: Long = 0,
+    /** Most skipped songs; `plays` holds the skip count. */
+    val mostSkipped: List<TopTrack> = emptyList(),
+    val year: YearSummary = YearSummary(),
+    val statsOff: Boolean = false,
 ) {
     companion object {
         fun from(o: JSONObject): Insights {
@@ -126,6 +140,15 @@ data class Insights(
                 longestStreak = o.optInt("longestStreak"),
                 daysActive = o.optInt("daysActive"),
                 since = if (o.has("since") && !o.isNull("since")) o.optLong("since") else null,
+                minutesToday = o.optLong("minutesToday"),
+                minutesWeek = o.optLong("minutesWeek"),
+                minutesMonth = o.optLong("minutesMonth"),
+                minutesYear = o.optLong("minutesYear"),
+                last30 = o.optJSONArray("last30").let { a -> List(a?.length() ?: 0) { a!!.optLong(it) } },
+                skips = o.optLong("skips"),
+                mostSkipped = o.optJSONArray("mostSkipped").mapObjects { t -> t.optJSONObject("track")?.let(Track::from)?.let { TopTrack(it, t.optInt("plays")) } },
+                year = o.optJSONObject("year")?.let { y -> YearSummary(y.optInt("year"), y.optLong("minutes"), y.optLong("plays"), y.optInt("daysActive"), y.intOrNull("busiestMonth")) } ?: YearSummary(),
+                statsOff = o.optBoolean("statsOff"),
             )
         }
     }

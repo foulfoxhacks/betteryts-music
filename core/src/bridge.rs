@@ -414,11 +414,24 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 		"library.listened" => {
 			let (id, seconds): (String, u64) = (arg(a, "id")?, arg(a, "seconds")?);
+			let day: Option<u32> = arg(a, "day")?;
 			with_state(|s| {
-				s.store.lib.add_listened(&id, seconds);
+				s.store.lib.add_listened(&id, seconds, day);
 				s.store.save()?;
 				Ok(Value::Null)
 			})
+		}
+		"library.skipped" => {
+			let (id, day): (String, Option<u32>) = (arg(a, "id")?, arg(a, "day")?);
+			with_state(|s| {
+				s.store.lib.record_skip(&id, day);
+				s.store.save()?;
+				Ok(Value::Null)
+			})
+		}
+		"library.statsOff" => {
+			let off: bool = arg(a, "off")?;
+			library_op(|l| l.stats_off = off)
 		}
 		"library.clearHistory" => library_op(|l| l.history.clear()),
 		"library.removeHistory" => {

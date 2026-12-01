@@ -1137,7 +1137,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             return
         }
         val skipped = queue.current
-        if (skipped != null && (player?.position ?: 0f) < 30f) stationFeedback(skipped, "skip")
+        if (skipped != null && (player?.position ?: 0f) < 30f) {
+            stationFeedback(skipped, "skip")
+            val day = java.time.LocalDate.now().toEpochDay()
+            io { runCatching { Core.skipped(skipped.id, day) } }
+        }
         nextLocal()
     }
 
@@ -1408,7 +1412,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         viewModelScope.launch {
             ready.join()
             try {
-                Core.listened(id, secs)
+                Core.listened(id, secs, java.time.LocalDate.now().toEpochDay())
             } catch (_: CoreException) {
             }
         }
@@ -1610,6 +1614,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         } catch (e: CoreException) {
             Load.Failed(e.message ?: "Couldn't work out your stats")
         }
+    }
+
+    fun setStatsOff(off: Boolean) = io {
+        library = Core.setStatsOff(off)
+        message = if (off) "Listening stats are off" else "Listening stats are on"
+        loadInsights()
     }
 
     fun clearListeningStats() = io {
