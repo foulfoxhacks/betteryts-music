@@ -55,8 +55,26 @@ class PlayerController(context: Context) {
         private set
     var buffering by mutableStateOf(false)
         private set
-    var position by mutableFloatStateOf(0f)
-        private set
+    private var positionState by mutableFloatStateOf(0f)
+    private var positionAt = 0L
+
+    /** Last reported position in seconds (the players report every half second). */
+    var position: Float
+        get() = positionState
+        private set(v) {
+            positionState = v
+            positionAt = android.os.SystemClock.elapsedRealtime()
+        }
+
+    /**
+     * The position right now, between reports: the last one plus the time since it, at the current
+     * speed, while playing. Capped at one second ahead in case reports stop. Lyrics use this.
+     */
+    fun livePosition(now: Long = android.os.SystemClock.elapsedRealtime()): Float {
+        val p = position
+        if (!playing || seeking || buffering) return p
+        return p + ((now - positionAt) / 1000f * speed).coerceIn(0f, 1f)
+    }
     var duration by mutableFloatStateOf(0f)
         private set
     var currentId by mutableStateOf<String?>(null)
