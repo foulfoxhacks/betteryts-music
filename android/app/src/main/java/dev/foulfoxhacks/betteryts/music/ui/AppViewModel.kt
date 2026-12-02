@@ -1360,7 +1360,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             return
         }
         io {
-            library = Core.played(t, now.hour, now.toLocalDate().toEpochDay())
+            // Whether the play counts is decided now, when it happens, not when the core gets to it.
+            library = Core.played(t, now.hour, now.toLocalDate().toEpochDay(), count = !statsSwitchedOff)
             playsRecorded++
         }
         stationFeedback(t, "played")
@@ -1645,7 +1646,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var statsSwitchedOff by mutableStateOf(false)
         private set
 
+    /** A switch change is on its way to the core; further taps wait, so changes can't overtake. */
+    private var statsSwitchBusy = false
+
     fun setStatsOff(off: Boolean) {
+        if (statsSwitchBusy || off == statsSwitchedOff) return
+        statsSwitchBusy = true
         val was = statsSwitchedOff
         statsSwitchedOff = off
         // Time listened before switching off still counts: reported first, in the same job.
@@ -1657,6 +1663,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             } catch (e: CoreException) {
                 statsSwitchedOff = was
                 throw e
+            } finally {
+                statsSwitchBusy = false
             }
         }
     }

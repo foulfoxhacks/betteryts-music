@@ -114,7 +114,7 @@ object Core {
 
     suspend fun toggleFavorite(track: Track) = libraryOp("favorite", args("track" to track.toJson()))
     /** Counts a play. [hour] and [day] are the phone's local hour and epoch day, for insights. */
-    suspend fun played(track: Track, hour: Int, day: Long) = libraryOp("played", args("track" to track.toJson(), "hour" to hour, "day" to day)).first
+    suspend fun played(track: Track, hour: Int, day: Long, count: Boolean = true) = libraryOp("played", args("track" to track.toJson(), "hour" to hour, "day" to day, "count" to count)).first
 
     /** Time actually listened to a song, reported when it stops. */
     suspend fun listened(id: String, seconds: Long, day: Long) {
