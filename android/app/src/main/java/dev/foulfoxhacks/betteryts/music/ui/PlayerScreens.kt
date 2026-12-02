@@ -447,7 +447,12 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntS
         Text("LYRICS FROM LRCLIB", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = LabelStyle, fontSize = 10.sp, color = Brand.Muted)
         // Timing: music videos with an intro run behind the album audio LRCLIB times to.
         if ((vm.lyrics[track.id] as? Load.Ready)?.value?.synced?.isNotEmpty() == true) LyricsTiming(vm, track)
+        val l = (vm.lyrics[track.id] as? Load.Ready)?.value
+        if (l != null && !l.instrumental) LyricsTools(vm, l)
     }
+    val scale = vm.lyricsScale
+    val q = vm.lyricsQuery.trim()
+    fun hit(text: String) = q.isNotEmpty() && text.contains(q, ignoreCase = true)
     when (val state = vm.lyrics[track.id]) {
         is Load.Ready -> {
             val l = state.value
@@ -459,18 +464,27 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntS
                     val active = i == current
                     Text(
                         row.text.ifBlank { "♪" },
-                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceIn(0f, ((track.durationSeconds?.toFloat() ?: Float.MAX_VALUE) - 1f).coerceAtLeast(0f))) }.padding(horizontal = 16.dp, vertical = 5.dp),
+                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceIn(0f, ((track.durationSeconds?.toFloat() ?: Float.MAX_VALUE) - 1f).coerceAtLeast(0f))) }
+                            .background(if (hit(row.text)) Brand.Gold.copy(alpha = 0.18f) else Color.Transparent).padding(horizontal = 16.dp, vertical = 5.dp),
                         color = when {
                             active -> Brand.Gold
                             i < current -> Brand.Muted.copy(alpha = 0.6f)
                             else -> Brand.Paper.copy(alpha = 0.85f)
                         },
-                        fontSize = if (active) 22.sp else 19.sp,
+                        fontSize = (if (active) 22 else 19).sp * scale,
                         fontWeight = if (active) FontWeight.Black else FontWeight.Bold,
-                        lineHeight = 28.sp,
+                        lineHeight = 28.sp * scale,
                     )
                 }
-                l.plain != null -> item { Text(l.plain, Modifier.padding(horizontal = 16.dp), color = Brand.Paper, fontSize = 18.sp, lineHeight = 28.sp) }
+                l.plain != null -> itemsIndexed(l.plain.lines(), key = { i, _ -> "plain-$i" }) { _, text ->
+                    Text(
+                        text,
+                        Modifier.fillMaxWidth().background(if (hit(text)) Brand.Gold.copy(alpha = 0.18f) else Color.Transparent).padding(horizontal = 16.dp),
+                        color = Brand.Paper,
+                        fontSize = 18.sp * scale,
+                        lineHeight = 28.sp * scale,
+                    )
+                }
                 else -> item { EmptyNote("No lyrics found", "LRCLIB doesn't have this song yet.") }
             }
         }
@@ -501,7 +515,8 @@ private fun LyricsAutoScroll(vm: AppViewModel, player: PlayerController, track: 
     }
     val current = line.intValue
     LaunchedEffect(current) {
-        if (current >= 0 && !list.isScrollInProgress) list.animateScrollToItem((LYRICS_FIRST_ROW + current - 3).coerceAtLeast(0))
+        // While finding in lyrics, the list stays where the user is reading.
+        if (current >= 0 && !list.isScrollInProgress && vm.lyricsQuery.isBlank()) list.animateScrollToItem((LYRICS_FIRST_ROW + current - 3).coerceAtLeast(0))
     }
 }
 
@@ -514,6 +529,28 @@ internal fun currentLyric(times: List<Float>, at: Float): Int {
         if (times[mid] <= at) lo = mid + 1 else hi = mid
     }
     return lo - 1
+}
+
+/** Text size (A− / A+) and find in lyrics, with how many lines match. */
+@Composable
+private fun LyricsTools(vm: AppViewModel, l: dev.foulfoxhacks.betteryts.music.core.Core.Lyrics) {
+    val q = vm.lyricsQuery.trim()
+    val lines = l.synced.map { it.text }.ifEmpty { l.plain?.lines().orEmpty() }
+    val matches = if (q.isEmpty()) 0 else lines.count { it.contains(q, ignoreCase = true) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Chip("A−", false) { vm.stepLyricsScale(-0.1f) }
+        Chip("A+", false) { vm.stepLyricsScale(0.1f) }
+        androidx.compose.material3.OutlinedTextField(
+            vm.lyricsQuery,
+            { vm.lyricsQuery = it },
+            Modifier.weight(1f),
+            placeholder = { Text("Find in lyrics", color = Brand.Muted, fontSize = 13.sp) },
+            trailingIcon = if (vm.lyricsQuery.isNotEmpty()) ({ Icon(AppIcons.Close, "Clear", Modifier.clickable { vm.lyricsQuery = "" }, tint = Brand.Muted) }) else null,
+            supportingText = if (q.isNotEmpty()) ({ Text(if (matches == 1) "1 line" else "$matches lines", color = Brand.Muted, fontSize = 11.sp) }) else null,
+            singleLine = true,
+            textStyle = androidx.compose.ui.text.TextStyle(color = Brand.Paper, fontSize = 14.sp),
+        )
+    }
 }
 
 /** "Lyrics timing: Earlier · +0.5 s · Later", remembered per song. */
