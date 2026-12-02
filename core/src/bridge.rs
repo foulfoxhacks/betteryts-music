@@ -406,9 +406,13 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			// The phone's local hour and day, for insights; the core doesn't know the time zone.
 			let hour: Option<u32> = arg(a, "hour")?;
 			let day: Option<u32> = arg(a, "day")?;
+			// `count: false`: the app had stats switched off when the song started (history still keeps it).
+			let count = arg::<Option<bool>>(a, "count")?.unwrap_or(true);
 			let now = Store::now();
 			library_op(|l| {
-				l.record_play(&t, now, hour, day);
+				if count {
+					l.record_play(&t, now, hour, day);
+				}
 				l.add_history(t, now)
 			})
 		}
@@ -936,6 +940,10 @@ mod tests {
 		call("library.played", json!({ "track": track("bbbbbbbbbbb") }));
 		call("library.played", json!({ "track": track("bbbbbbbbbbb"), "hour": 21, "day": 20_000 }));
 		call("library.listened", json!({ "id": "bbbbbbbbbbb", "seconds": 125 }));
+		// Started while stats were switched off: in the history, not in the counts.
+		let off = call("library.played", json!({ "track": track("ddddddddddd"), "count": false }));
+		assert_eq!(off["data"]["library"]["history"][0]["id"], "ddddddddddd");
+		call("library.played", json!({ "track": track("bbbbbbbbbbb"), "count": false }));
 		let ins = call("insights", json!({ "today": 20_000 }));
 		assert_eq!((ins["data"]["totalPlays"].as_u64(), ins["data"]["minutes"].as_u64(), ins["data"]["currentStreak"].as_u64()), (Some(2), Some(2), Some(1)));
 		let smart = call("smart.list", json!({}));
