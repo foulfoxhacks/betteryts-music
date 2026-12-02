@@ -64,8 +64,9 @@ sideload updater (`update/Updater.kt`).
 
 - **Exists:** LRCLIB lyrics with synced highlighting and auto-scroll, tap a line to seek,
   per-song timing offset, attribution line (`ui/PlayerScreens.kt` ~400–500).
-- **Missing:** lyric font size, full-screen lyrics, search inside lyrics, karaoke (word-level)
-  style, translations (LRCLIB has none).
+- **Done since the audit:** lyrics text size (A− / A+, 0.8×–1.6×) and find in lyrics, which marks
+  matching lines and pauses following the song (`ui/PlayerScreens.kt` `LyricsTools`).
+- **Missing:** full-screen lyrics, karaoke (word-level) style, translations (LRCLIB has none).
 
 ## 3.7 Library
 
@@ -128,3 +129,4 @@ Each feature lands as its own PR; this list is updated with every merge.
 | Base audit: desktop layouts that conflicted, artist "Load more" crash | - | [#36](https://github.com/foulfoxhacks/betteryts-music/pull/36) | done |
 | Base audit: Android fixes from a device pass | - | [#37](https://github.com/foulfoxhacks/betteryts-music/pull/37) | done |
 | Base audit: remaining Android screens and tablet layout | - | [#38](https://github.com/foulfoxhacks/betteryts-music/pull/38) | in review |
+| Lyrics: text size, find in lyrics | 3.6 | (this PR) | in review |
