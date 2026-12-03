@@ -269,7 +269,7 @@ fun SyncCard(vm: AppViewModel) {
             onDismissRequest = { erasingHistory = false },
             containerColor = Brand.Raised,
             title = { Text("Erase shared history?", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
-            text = { Text("Permanently delete the separate encrypted history copy. This phone's local history stays. Other devices with sharing still enabled may upload their copy again.", color = Brand.Paper) },
+            text = { Text("Permanently delete the separate encrypted history copy. This phone's local history stays. Other devices must turn sharing off and explicitly enable it again before creating a new shared copy.", color = Brand.Paper) },
             confirmButton = { TextButton(onClick = { erasingHistory = false; vm.eraseHistorySync() }) { Text("Erase shared copy", style = ButtonTextStyle, color = Brand.Ember) } },
             dismissButton = { TextButton(onClick = { erasingHistory = false }) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
         )
