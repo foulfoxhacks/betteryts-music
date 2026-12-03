@@ -216,6 +216,47 @@ object Core {
         request("sync.leave", args("erase" to erase))
     }
 
+    data class HistorySyncStatus(
+        val enabled: Boolean,
+        val lastSync: Long,
+        val lastError: String?,
+        val librarySyncEnabled: Boolean,
+    )
+
+    suspend fun historySyncStatus(): HistorySyncStatus {
+        val o = obj("historySync.status")
+        val state = o.optJSONObject("state") ?: JSONObject()
+        return HistorySyncStatus(
+            state.optBoolean("enabled"),
+            state.optLong("lastSync"),
+            state.str("lastError"),
+            o.optBoolean("librarySyncEnabled"),
+        )
+    }
+
+    /** Explicit per-device opt-in. This does not upload anything until historySyncNow is called. */
+    suspend fun historySyncEnable(): HistorySyncStatus {
+        obj("historySync.enable")
+        return historySyncStatus()
+    }
+
+    /** Stops future writes on this device; it deliberately leaves the encrypted server copy. */
+    suspend fun historySyncDisable(): HistorySyncStatus {
+        obj("historySync.disable")
+        return historySyncStatus()
+    }
+
+    suspend fun historySyncNow(): Pair<Library?, Boolean> {
+        val o = obj("historySync.now")
+        return o.optJSONObject("library")?.let(Library::from) to o.optBoolean("changed")
+    }
+
+    /** Erases only the separate shared-history vault. Local history remains on this device. */
+    suspend fun historySyncErase(): HistorySyncStatus {
+        obj("historySync.erase")
+        return historySyncStatus()
+    }
+
     // ---- BTLink: encrypted local-network sync (core/src/link) ----
 
     /** Starts hosting; returns (invite, this device's fingerprint). */
