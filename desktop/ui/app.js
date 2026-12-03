@@ -1207,6 +1207,7 @@ const settingsPages = {
       );
     } else if (!historySyncState.enabled) {
       historyPanel.append(
+        historySyncState.lastError ? el('p', { class: 'err', text: historySyncState.lastError }) : null,
         el('p', { class: 'muted', text: 'History is local on this computer until you enable sharing. Enabling uploads the current recent YouTube history.' }),
         el('button', { class: 'primary', text: historySyncing ? 'Enabling…' : 'Enable history sharing on this computer', disabled: historySyncing, onclick: async () => {
           const yes = await confirmBox('Enable history sharing?', 'Upload this computer’s current recent YouTube listening history to a separate encrypted vault. Local-file tracks and listening statistics are excluded. Turning sharing off later does not erase the uploaded copy.', 'Enable sharing');
