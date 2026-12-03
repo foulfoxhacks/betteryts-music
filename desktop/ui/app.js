@@ -532,7 +532,7 @@ async function syncNow(quiet = true) {
     syncState = await core('sync.status');
     if (r.changed) { library = r.library; settings = await core('settings.get').catch(() => settings); applyTheme(); renderSide(); if (['home', 'library', 'userPlaylist', 'liked'].includes(route.view)) render(); if (!quiet) toast('Synced'); }
     else if (!quiet) toast('Already up to date');
-  } catch (e) { if (!quiet) fail(e); } finally { syncing = false; renderSyncBadge(); }
+  } catch (e) { syncState = await core('sync.status').catch(() => syncState); if (!quiet) fail(e); } finally { syncing = false; renderSyncBadge(); }
 }
 function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(true), 5000); }
 setInterval(() => syncNow(true), 300_000);

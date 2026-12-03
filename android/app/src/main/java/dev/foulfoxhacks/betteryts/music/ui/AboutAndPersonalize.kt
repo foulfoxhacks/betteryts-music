@@ -194,7 +194,7 @@ fun SyncCard(vm: AppViewModel) {
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshSync() }
     val s = vm.syncStatus
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Keep liked songs, playlists, followed artists, dislikes, history, hidden lists and smart playlists the same here, on the website (yts.foulfoxhacks.dev) and on your other devices. End-to-end encrypted: the server only stores what it can't read.", color = Brand.Muted, fontSize = 13.sp)
+        Text("Keep liked songs, playlists, followed artists, dislikes, history, hidden lists and smart playlists the same here, on the website (yts.foulfoxhacks.dev) and on your other devices. Listening history stays on this device. End-to-end encrypted: the server only stores what it can't read.", color = Brand.Muted, fontSize = 13.sp)
         if (!s.enabled) {
             BrandButton(if (vm.syncBusy) "Turning on…" else "Turn on sync", { vm.startSync(null) }, primary = true, enabled = !vm.syncBusy)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
