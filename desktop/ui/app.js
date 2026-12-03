@@ -1227,7 +1227,7 @@ const settingsPages = {
           el('button', { class: 'primary', text: historySyncing ? 'Syncing…' : 'Sync history now', disabled: historySyncing, onclick: async () => { await syncHistoryNow(false); render(); } }),
           el('button', { text: 'Turn off on this computer', disabled: historySyncing, onclick: async () => { try { await core('historySync.disable'); historySyncState = (await core('historySync.status')).state; render(); } catch (error) { fail(error); } } }),
           el('button', { text: 'Erase shared history copy', disabled: historySyncing, onclick: async () => {
-            const yes = await confirmBox('Erase shared history?', 'Permanently delete the separate history vault. Local history stays on this computer. Other devices that still share history can upload it again.', 'Erase shared copy');
+            const yes = await confirmBox('Erase shared history?', 'Permanently delete the separate history vault. Local history stays on this computer. Other devices must turn sharing off and explicitly enable it again before creating a new shared copy.', 'Erase shared copy');
             if (!yes) return;
             try { await core('historySync.erase'); const state = await core('historySync.status'); historySyncState = state.state; render(); }
             catch (error) { fail(error); }
