@@ -26,6 +26,7 @@ struct State {
 	stations: StationStore,
 	station_epoch: u64,
 	sync: crate::sync::SyncStore,
+	history_sync: crate::history_sync::HistorySyncStore,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -42,7 +43,7 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> Result<R, CoreError>) -> Result<R, CoreError> {
 	let mut guard = state();
-	let s = guard.get_or_insert_with(|| State { api: Api::new(DEFAULT_BASE), queue: Queue::default(), store: Store::in_memory(), settings: SettingsStore::in_memory(), stations: StationStore::in_memory(), station_epoch: 0, sync: crate::sync::SyncStore::in_memory() });
+	let s = guard.get_or_insert_with(|| State { api: Api::new(DEFAULT_BASE), queue: Queue::default(), store: Store::in_memory(), settings: SettingsStore::in_memory(), stations: StationStore::in_memory(), station_epoch: 0, sync: crate::sync::SyncStore::in_memory(), history_sync: crate::history_sync::HistorySyncStore::in_memory() });
 	f(s)
 }
 
@@ -166,7 +167,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			let (queue, station_epoch) = guard.take().map(|s| (s.queue, s.station_epoch.wrapping_add(1))).unwrap_or_default();
 			let mut api = Api::new(&base);
 			api.region = opt_str(a, "region").unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect::<String>().to_uppercase();
-			*guard = Some(State { api, queue, store: Store::open(Path::new(&dir)), settings: SettingsStore::open(Path::new(&dir)), stations: StationStore::open(Path::new(&dir)), station_epoch, sync: crate::sync::SyncStore::open(Path::new(&dir)) });
+			*guard = Some(State { api, queue, store: Store::open(Path::new(&dir)), settings: SettingsStore::open(Path::new(&dir)), stations: StationStore::open(Path::new(&dir)), station_epoch, sync: crate::sync::SyncStore::open(Path::new(&dir)), history_sync: crate::history_sync::HistorySyncStore::open(Path::new(&dir)) });
 			Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "baseUrl": base }))
 		}
 
@@ -783,14 +784,23 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		// ---- BetterYTS Sync: end-to-end encrypted library sync (sync.rs) ----
 		"sync.get" => with_state(|s| Ok(s.sync.state.view())),
 		"sync.newCode" => with_state(|s| {
-			s.sync.state.set_code(&crate::sync::code_of(&crate::sync::new_key()))?;
+			let code = crate::sync::code_of(&crate::sync::new_key());
+			let normalized = s.sync.state.set_code(&code)?;
+			if s.history_sync.state.code.as_deref() != Some(normalized.as_str()) {
+				s.history_sync.state.disable();
+				s.history_sync.save()?;
+			}
 			s.sync.save()?;
 			Ok(s.sync.state.view())
 		}),
 		"sync.setCode" => {
 			let code: String = arg(a, "code")?;
 			with_state(|s| {
-				s.sync.state.set_code(&code)?;
+				let normalized = s.sync.state.set_code(&code)?;
+				if s.history_sync.state.code.as_deref() != Some(normalized.as_str()) {
+					s.history_sync.state.disable();
+					s.history_sync.save()?;
+				}
 				s.sync.save()?;
 				Ok(s.sync.state.view())
 			})
@@ -798,6 +808,8 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"sync.off" => with_state(|s| {
 			let had = s.sync.state.code.take().is_some();
 			s.sync.state = crate::sync::SyncState::default();
+			s.history_sync.state.disable();
+			s.history_sync.save()?;
 			s.sync.save()?;
 			Ok(json!({ "removed": had }))
 		}),
@@ -929,6 +941,122 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			}
 			handle("sync.off", &Value::Null)?;
 			Ok(Value::Null)
+		}
+
+		// ---- Separately encrypted, opt-in listening-history sync ----
+		"historySync.status" => with_state(|s| Ok(json!({
+			"librarySyncEnabled": s.sync.state.code.is_some(),
+			"state": s.history_sync.state.view()
+		}))),
+		"historySync.enable" => with_state(|s| {
+			let code = s.sync.state.code.clone().ok_or_else(|| CoreError::invalid("Turn on library Sync first"))?;
+			s.history_sync.state.enable(&code).map_err(CoreError::from)?;
+			s.history_sync.save()?;
+			Ok(s.history_sync.state.view())
+		}),
+		"historySync.disable" => with_state(|s| {
+			s.history_sync.state.disable();
+			s.history_sync.save()?;
+			Ok(s.history_sync.state.view())
+		}),
+		"historySync.now" => {
+			let (api, mut history_state, local_entries, before_library) = with_state(|s| {
+				if !s.history_sync.state.enabled {
+					return Err(CoreError::invalid("Listening-history sharing is turned off on this device"));
+				}
+				if s.sync.state.code.as_deref() != s.history_sync.state.code.as_deref() {
+					return Err(CoreError::invalid("History sharing belongs to a different library Sync code. Turn it off and enable it again after joining the current library."));
+				}
+				let mut entries = Vec::new();
+				for item in &s.store.lib.history {
+					if !crate::backup::is_video_id(&item.track.id) { continue; }
+					let mut value = to_value(&item.track)?;
+					value["at"] = json!(item.played_at);
+					entries.push(value);
+				}
+				entries.sort_by(|a, b| b["at"].as_u64().cmp(&a["at"].as_u64()));
+				entries.truncate(300);
+				Ok((s.api.clone(), s.history_sync.state.clone(), entries, s.store.lib.clone()))
+			})?;
+			let state_before = history_state.clone();
+			let outcome = match crate::history_sync::sync_once(&api, &mut history_state, &local_entries, Store::now()) {
+				Ok(outcome) => outcome,
+				Err(message) => {
+					let _ = with_state(|s| {
+						if s.history_sync.state == state_before {
+							s.history_sync.state.last_error = Some(message.clone());
+							s.history_sync.save()?;
+						}
+						Ok(())
+					});
+					return Err(CoreError::from(message));
+				}
+			};
+			with_state(|s| {
+				if s.history_sync.state != state_before || s.store.lib != before_library {
+					return Err(CoreError::from("Listening history or sharing settings changed during sync. Try again."));
+				}
+				let shared_ids: std::collections::HashSet<String> = history_state.ledger.keys()
+					.filter_map(|key| key.strip_prefix("h:").map(str::to_string)).collect();
+				let mut shared_entries = Vec::new();
+				for mut value in outcome.entries.clone() {
+					let at = value.get("at").and_then(Value::as_u64).ok_or_else(|| CoreError::from("The shared history returned an invalid play timestamp"))?;
+					if let Some(object) = value.as_object_mut() {
+						object.remove("at");
+						object.insert("playedAt".into(), json!(at));
+					}
+					let entry: crate::library::HistoryEntry = serde_json::from_value(value)
+						.map_err(|_| CoreError::from("The shared history returned an invalid entry"))?;
+					shared_entries.push(entry);
+				}
+				let local_files: Vec<_> = s.store.lib.history.iter()
+					.filter(|entry| entry.track.id.starts_with("local:")).cloned().collect();
+				let unshared_local: Vec<_> = s.store.lib.history.iter()
+					.filter(|entry| !entry.track.id.starts_with("local:") && !shared_ids.contains(&entry.track.id))
+					.cloned().collect();
+				let mut combined = Vec::new();
+				let mut seen = std::collections::HashSet::new();
+				for entry in local_files.into_iter().chain(shared_entries).chain(unshared_local) {
+					if seen.insert(entry.track.id.clone()) { combined.push(entry); }
+				}
+				combined.sort_by(|a, b| b.played_at.cmp(&a.played_at));
+				// Keep device files first if the native 500-entry cap is reached.
+				let local_file_ids: std::collections::HashSet<String> = s.store.lib.history.iter()
+					.filter(|entry| entry.track.id.starts_with("local:"))
+					.map(|entry| entry.track.id.clone()).collect();
+				combined.sort_by(|a, b| {
+					local_file_ids.contains(&b.track.id).cmp(&local_file_ids.contains(&a.track.id))
+						.then_with(|| b.played_at.cmp(&a.played_at))
+				});
+				combined.truncate(crate::library::MAX_HISTORY);
+				let changed = combined != s.store.lib.history;
+				if changed {
+					s.store.lib.history = combined;
+					s.store.save()?;
+				}
+				s.history_sync.state = history_state;
+				s.history_sync.save()?;
+				Ok(json!({
+					"changed": changed,
+					"version": outcome.version,
+					"lastSync": s.history_sync.state.last_sync,
+					"state": s.history_sync.state.view(),
+					"library": library_view(&s.store.lib)?
+				}))
+			})
+		}
+		"historySync.erase" => {
+			let (api, mut history_state) = with_state(|s| Ok((s.api.clone(), s.history_sync.state.clone())))?;
+			let state_before = history_state.clone();
+			crate::history_sync::erase(&api, &mut history_state).map_err(CoreError::from)?;
+			with_state(|s| {
+				if s.history_sync.state != state_before {
+					return Err(CoreError::from("History sharing settings changed while erasing the vault."));
+				}
+				s.history_sync.state = history_state;
+				s.history_sync.save()?;
+				Ok(s.history_sync.state.view())
+			})
 		}
 
 		// ---- BTLink: encrypted local-network sync (link/) ----
