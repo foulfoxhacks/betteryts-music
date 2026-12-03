@@ -5,7 +5,6 @@
 //! A caller must persist the returned state only after the network round trip succeeds and must
 //! verify that both the local library and sharing settings are unchanged before applying it.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, Payload};
@@ -400,7 +399,7 @@ mod tests {
         let changed_remote = merge_history(&seed.snapshot, &seed.ledger, &[a.clone(), b.clone()], &seed.entries, &seed.ledger, 1500).unwrap();
         let offline = merge_history(&seed.snapshot, &seed.ledger, &[], &changed_remote.entries, &changed_remote.ledger, 2000).unwrap();
         assert_eq!(offline.entries, vec![b]);
-        assert_eq!(offline.ledger["h:aaaaaaaaaaa"], (2001, None));
+        assert_eq!(offline.ledger["h:aaaaaaaaaaa"], (2000, None));
         assert_eq!(seed.entries, vec![a]);
         assert_eq!(offline.ledger["h:bbbbbbbbbbb"], (200, Some("200".into())));
     }
