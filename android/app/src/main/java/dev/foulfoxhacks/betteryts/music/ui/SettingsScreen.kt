@@ -124,6 +124,9 @@ fun SettingsScreen(vm: AppViewModel, pad: PaddingValues) {
             }
             item(key = "community-install") { CommunityInstallCard(vm) }
 
+            item { SectionHeader("Sync") }
+            item { SyncCard(vm) }
+
             item { SectionHeader("Backup") }
             item { BackupCard(vm) }
 

@@ -235,6 +235,23 @@ impl Api {
 		result
 	}
 
+	/// An authenticated request (sync): never cached, never retried; v1 envelopes are unwrapped.
+	pub fn request_auth(&self, method: &str, path: &str, bearer: &str, body: Option<&Value>) -> Result<Value, CoreError> {
+		let url = self.url(path, &[]);
+		let started = Instant::now();
+		let req = self.agent.request(method, &url).timeout(Duration::from_secs(30)).set("Authorization", &format!("Bearer {bearer}"));
+		let res = match body {
+			Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
+			None => req.call(),
+		};
+		let result = match res {
+			Ok(res) => read_json(res),
+			Err(e) => Err(error_from(e)),
+		};
+		log_request(if method == "GET" { "GET" } else if method == "PUT" { "PUT" } else { "DELETE" }, &url, &result, started, false, 0);
+		result
+	}
+
 	fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, CoreError> {
 		let url = self.url(path, query);
 		let started = Instant::now();

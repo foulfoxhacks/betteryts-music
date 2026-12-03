@@ -77,7 +77,12 @@ function tick() {
 }
 let seeking = false;
 $('seek').addEventListener('input', () => { seeking = true; });
-$('seek').addEventListener('change', () => { if (ytReady && duration) yt.seekTo(Number($('seek').value) / 1000 * duration, true); seeking = false; });
+$('seek').addEventListener('change', () => {
+  const to = Number($('seek').value) / 1000 * duration;
+  if (lan?.role === 'member') lanSend({ type: 'seek', position: to });
+  else if (ytReady && duration) { if (lan?.role === 'host') lanSend({ type: 'seek', position: to }, 60); yt.seekTo(to, true); }
+  seeking = false;
+});
 
 // Exponential volume: the slider's position cubed, for fine control at low volume.
 function applyVolume() {
@@ -99,7 +104,19 @@ async function playList(tracks, start = 0, shuffle = false) {
     playCurrent();
   } catch (e) { fail(e); }
 }
-function playCurrent() { if (queue.current) { load(queue.current.id, true); renderNow(); } }
+function playCurrent() {
+  const t = queue.current;
+  if (!t) return;
+  if (lan?.role === 'host') {
+    // Everyone cues the song, then starts it together.
+    load(t.id, false);
+    lanSend({ type: 'custom', data: JSON.stringify({ title: t.title, artist: t.artist }) }, 0);
+    lanSend({ type: 'load', id: t.id, position: 0 }, 0);
+    lanSend({ type: 'play', position: 0 }, 700);
+    setTimeout(() => ytReady && yt.playVideo(), 700);
+  } else load(t.id, true);
+  renderNow();
+}
 async function next(user = true) {
   try {
     if (user && station && queue.current && position < 30) core('station.feedback', { track: queue.current, kind: 'skip' }).catch(() => {});
@@ -111,7 +128,13 @@ async function previous() {
   if (position > 4 && ytReady) { yt.seekTo(0, true); return; }
   try { await setQueue(await core('queue.previous')); playCurrent(); } catch (e) { fail(e); }
 }
-function togglePlay() { if (!ytReady) return; if (!queue.current) return; playing ? yt.pauseVideo() : yt.playVideo(); }
+function togglePlay() {
+  if (!ytReady) return;
+  if (lan?.role === 'member') { lanSend({ type: playing ? 'pause' : 'play', position }); return; }
+  if (!queue.current) return;
+  if (lan?.role === 'host') { const play = !playing; lanSend({ type: play ? 'play' : 'pause', position }); setTimeout(() => (play ? yt.playVideo() : yt.pauseVideo()), 150); return; }
+  playing ? yt.pauseVideo() : yt.playVideo();
+}
 async function onStarted() {
   const t = queue.current; if (!t) return;
   if (isDisliked(t.id)) { toast('Skipped a song you disliked'); next(false); return; }
@@ -182,7 +205,74 @@ function pushMedia() {
   invoke('media_update', { title: t.title, artist: t.artist, art: art(t), playing, position, duration }).catch(() => {});
 }
 
-async function toggleFav(t) { try { const r = await core('library.favorite', { track: t }); library = r.library; toast(r.result ? 'Added to favorites' : 'Removed from favorites'); renderNow(); } catch (e) { fail(e); } }
+async function toggleFav(t) { try { const r = await core('library.favorite', { track: t }); library = r.library; scheduleSync(); toast(r.result ? 'Added to favorites' : 'Removed from favorites'); renderNow(); } catch (e) { fail(e); } }
+
+// ---------- desktop parity: sync, insights, link nearby devices, themes ----------
+let syncTimer = 0, syncing = false;
+async function syncNow(quiet = true) {
+  if (syncing) return;
+  syncing = true;
+  try {
+    const st = await core('sync.status');
+    if (!st.enabled) return;
+    const r = await core('sync.now');
+    if (r.changed) { library = r.library; if (!quiet) toast('Synced'); if (tab === 'library' || tab === 'home') render(); }
+    else if (!quiet) toast('Already up to date');
+  } catch (e) { if (!quiet) fail(e); } finally { syncing = false; }
+}
+function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(true), 5000); }
+setInterval(() => syncNow(true), 300_000);
+
+function applyTheme() { document.documentElement.dataset.theme = prefs.theme || 'betteryts'; }
+
+// Link nearby devices (BTLink): this computer hosts or follows a host on the same network.
+let lan = null, lanTimer = 0;
+async function lanPoll() {
+  try {
+    const o = await core('lan.poll');
+    lan = o.active ? o : null;
+    for (const e of o.events || []) {
+      if (e.type === 'connected') toast(lan?.role === 'host' ? `${e.name} joined` : `Linked with ${e.name}`);
+      else if (e.type === 'disconnected') toast(`${e.name || 'A device'} left`);
+      else if (e.type === 'denied') toast('The host has locked the controls');
+      else if (e.type === 'control' && lan?.role === 'member') applyLan(e.command, e.inMs);
+      else if (e.type === 'control' && lan?.role === 'host') hostRequest(e.command);
+    }
+    if (tab === 'link') renderLinkStatus();
+  } catch (e) { /* the next poll retries */ }
+  lanTimer = lan ? setTimeout(lanPoll, 40) : 0;
+}
+function lanSend(command, leadMs = 150) { return core('lan.send', { command, leadMs }).catch(() => {}); }
+function applyLan(cmd, inMs) {
+  const late = Math.max(0, -inMs) / 1000, pos = cmd.position || 0;
+  const run = {
+    custom: () => { try { const m = JSON.parse(cmd.data); $('nowTitle').textContent = m.title; $('nowArtist').textContent = m.artist; } catch (e) {} },
+    load: () => { if (ytReady) yt.cueVideoById({ videoId: cmd.id, startSeconds: pos }); else pendingLoad = [cmd.id, false]; },
+    play: () => { if (ytReady) { yt.seekTo(pos + late, true); yt.playVideo(); } },
+    pause: () => { if (ytReady) { yt.pauseVideo(); yt.seekTo(pos, true); } },
+    seek: () => { if (ytReady) yt.seekTo(pos + (playing ? late : 0), true); },
+    stop: () => { if (ytReady) yt.pauseVideo(); },
+  }[cmd.type];
+  if (!run) return;
+  if (cmd.type === 'custom' || cmd.type === 'load' || inMs <= 0) run(); else setTimeout(run, inMs);
+}
+function hostRequest(cmd) {
+  if (cmd.type === 'play' && !playing) togglePlay();
+  else if (cmd.type === 'pause' && playing) togglePlay();
+  else if (cmd.type === 'seek' && ytReady) { lanSend({ type: 'seek', position: cmd.position }, 60); yt.seekTo(cmd.position, true); }
+}
+function renderLinkStatus() {
+  const box = document.getElementById('linkStatus');
+  if (!box) return;
+  box.replaceChildren();
+  if (!lan) { box.append(el('p', { class: 'muted', text: 'Not linked.' })); return; }
+  box.append(el('p', { text: lan.role === 'host' ? `Hosting · ${lan.peers.length} linked` : (lan.peers[0] ? `Linked with ${lan.peers[0].name}` : 'Connecting…') }));
+  if (lan.invite) box.append(el('code', { class: 'code', text: `betterytsmusic://link?i=${encodeURIComponent(lan.invite)}` }), el('button', { text: 'Copy invite', onclick: () => navigator.clipboard.writeText(`betterytsmusic://link?i=${encodeURIComponent(lan.invite)}`).then(() => toast('Invite copied')) }));
+  for (const p of lan.peers) box.append(el('p', { class: 'muted', text: `${p.name} · ${p.fingerprint}` }));
+  if (lan.rttMs != null) box.append(el('p', { class: 'muted', text: `Round trip ${lan.rttMs.toFixed(1)} ms` }));
+  if (lan.role === 'host') { const lock = el('input', { type: 'checkbox' }); lock.checked = lan.locked; lock.onchange = () => core('lan.lock', { locked: lock.checked }); box.append(el('label', { class: 'row' }, lock, el('span', { text: 'Only I control playback' }))); }
+  box.append(el('button', { text: lan.role === 'host' ? 'Stop hosting' : 'Leave', onclick: async () => { await core('lan.leave'); lan = null; renderLinkStatus(); } }));
+}
 
 const views = {
   async home(m) {
@@ -235,8 +325,45 @@ const views = {
     for (const s of [...st.saved, ...st.recent]) m.append(el('div', { class: 'track', onclick: async () => { try { const p = await core('station.resume', { id: s.id }); station = p.station; await setQueue(await core('queue.set', { tracks: p.tracks, start: 0 })); playCurrent(); } catch (e) { fail(e); } } }, el('img', { src: s.seed.art || 'logo.png', alt: '' }), el('div', { class: 't' }, el('b', { text: s.seed.title }), el('span', { text: `${s.saved ? 'Saved' : 'Recent'} · ${s.mix}` }))));
     if (!st.saved.length && !st.recent.length) m.append(el('p', { class: 'muted', text: 'Start radio from any song (Radio button) and it shows up here.' }));
   },
+  async insights(m) {
+    m.append(el('h1', { text: 'Insights' }), el('p', { class: 'muted', text: 'Worked out on this computer from what you play. Never uploaded.' }));
+    const d = new Date();
+    const i = await core('insights', { today: Math.floor((d - d.getTimezoneOffset() * 60000) / 86400000) });
+    if (!i.totalPlays) { m.append(el('p', { class: 'muted', text: 'Play some songs and your stats show up here.' })); return; }
+    m.append(el('div', { class: 'row' }, [[i.minutes, 'minutes'], [i.totalPlays, 'plays'], [i.distinctArtists, 'artists'], [i.currentStreak, 'day streak']].map(([v, l]) => el('div', { class: 'stat' }, el('b', { text: String(v) }), el('span', { text: l })))));
+    const max = Math.max(1, ...i.hours);
+    m.append(el('h2', { text: i.listener || 'When you listen' }), el('div', { class: 'bars' }, i.hours.map((n) => { const s = el('span', { class: n === max ? 'peak' : '', title: `${n} plays` }); s.style.height = `${4 + 96 * n / max}%`; return s; })));
+    if (i.topArtists.length) m.append(el('h2', { text: 'Top artists' }), ...i.topArtists.map((a, n) => el('p', { text: `${n + 1}. ${a.name} · ${a.plays} plays` })));
+    if (i.topTracks.length) { const ts = i.topTracks.map((t) => t.track); m.append(el('h2', { text: 'Top songs' }), ...trackList(ts)); }
+  },
+  async link(m) {
+    m.append(el('h1', { text: 'Link nearby devices' }), el('p', { class: 'muted', text: 'Play in sync with phones and computers on the same network: encrypted, and only devices with your invite can join. Each device plays its own official player; the link keeps them together.' }));
+    const invite = el('input', { type: 'text', placeholder: 'Paste an invite (btlink:1:… or betterytsmusic://link?i=…)' });
+    m.append(el('div', { class: 'row' }, el('button', { class: 'primary', text: 'Host on this network', onclick: async () => { try { await core('lan.host', { name: 'BetterYTS desktop' }); if (!lanTimer) lanPoll(); } catch (e) { fail(e); } } })),
+      el('h2', { text: 'Join' }), invite, el('div', { class: 'row', style: 'margin-top:8px' }, el('button', { text: 'Join', onclick: async () => { try { await core('lan.join', { invite: invite.value, name: 'BetterYTS desktop' }); if (ytReady) yt.pauseVideo(); if (!lanTimer) lanPoll(); } catch (e) { fail(e); } } })),
+      el('h2', { text: 'Status' }), el('div', { id: 'linkStatus' }));
+    renderLinkStatus();
+  },
   async settings(m) {
     m.append(el('h1', { text: 'Settings' }));
+    const theme = el('select', {}, ...[['betteryts', 'BetterYTS'], ['amoled', 'AMOLED'], ['daylight', 'Daylight']].map(([v, l]) => { const o = el('option', { value: v, text: l }); if ((prefs.theme || 'betteryts') === v) o.selected = true; return o; }));
+    theme.onchange = () => { prefs.theme = theme.value; savePrefs(); applyTheme(); };
+    m.append(el('label', { class: 'row' }, el('span', { text: 'Theme' }), theme));
+    m.append(el('h2', { text: 'Sync' }), el('p', { class: 'muted', text: 'Keep this library the same on the website, your phone and other computers. End-to-end encrypted: the server only stores what it can\'t read.' }));
+    const st = await core('sync.status').catch(() => ({ enabled: false }));
+    const codeBox = el('code', { class: 'code' });
+    codeBox.hidden = true;
+    const showCode = (c) => { codeBox.textContent = `${c}  (anyone with this code can read your synced library)`; codeBox.hidden = false; };
+    if (!st.enabled) {
+      const input = el('input', { type: 'text', placeholder: 'BTS1-… code from another device' });
+      m.append(el('div', { class: 'row' }, el('button', { class: 'primary', text: 'Turn on sync', onclick: async () => { try { const r = await core('sync.create'); library = r.result.library; showCode(r.code); toast('Sync is on'); } catch (e) { fail(e); } } })), input,
+        el('div', { class: 'row', style: 'margin-top:8px' }, el('button', { text: 'Join', onclick: async () => { try { const r = await core('sync.join', { code: input.value }); library = r.result.library; toast('Joined'); render(); } catch (e) { fail(e); } } })));
+    } else {
+      m.append(el('p', { text: `On · last synced ${st.lastSync ? new Date(st.lastSync).toLocaleString() : 'not yet'}` }), st.lastError ? el('p', { class: 'muted', text: st.lastError }) : null,
+        el('div', { class: 'row' }, el('button', { class: 'primary', text: 'Sync now', onclick: () => syncNow(false) }), el('button', { text: 'Show code', onclick: async () => showCode(await core('sync.code')) }),
+          el('button', { text: 'Turn off', onclick: async () => { const erase = confirm('Turn off sync on this computer?\n\nOK also deletes the server copy. Cancel keeps it.'); await core('sync.leave', { erase }); render(); } })));
+    }
+    m.append(codeBox);
     const auto = el('input', { type: 'checkbox' }); auto.checked = prefs.autoplay !== false;
     auto.addEventListener('change', () => { prefs.autoplay = auto.checked; savePrefs(); });
     const compact = el('input', { type: 'checkbox' }); compact.checked = !!prefs.compact;
@@ -295,6 +422,8 @@ listen('media-control', (e) => {
 
 (async function start() {
   document.body.classList.toggle('compact', !!prefs.compact);
+  applyTheme();
+  syncNow(true);
   try {
     library = await core('library.get');
     await setQueue(await core('queue.get'));

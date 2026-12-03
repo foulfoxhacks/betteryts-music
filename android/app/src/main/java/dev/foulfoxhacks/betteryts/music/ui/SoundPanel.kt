@@ -65,6 +65,7 @@ fun SoundPanel(vm: AppViewModel, player: PlayerController, onDismiss: () -> Unit
                 if (!local && track != null) {
                     item { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Captions", color = Brand.Paper, fontWeight = FontWeight.Bold)
+                        PickRow("Always show captions in my language", vm.captionsDefault) { vm.updateCaptionsDefault(it) }
                         val tracks = player.captionTracks
                         if (tracks.isEmpty()) {
                             BrandButton("Find captions", { player.listCaptions() })

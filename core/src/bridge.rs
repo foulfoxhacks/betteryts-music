@@ -125,6 +125,34 @@ fn station_step(station: Station, step: impl FnOnce(&mut Station, &crate::statio
 	})
 }
 
+/// One sync round: export (under the lock), merge over the network (without it), apply the result.
+fn run_sync() -> Result<Value, CoreError> {
+	let dir = data_dir();
+	let mut st = crate::sync::load(&dir);
+	let (api, local) = with_state(|s| Ok((s.api.clone(), crate::backup::export_with_queue(&s.store.lib, &s.settings.settings, env!("CARGO_PKG_VERSION"), Store::now(), &s.queue.view().tracks))))?;
+	let result = crate::sync::sync_once(&api, &mut st, &local, Store::now());
+	match result {
+		Ok(out) => {
+			if let Some(merged) = &out.merged {
+				with_state(|s| {
+					crate::backup::import_with(&merged.to_string(), &mut s.store, &mut s.settings.settings, crate::backup::Mode::Sync)?;
+					s.store.save()?;
+					s.settings.save()?;
+					Ok(())
+				})?;
+			}
+			crate::sync::save(&dir, &st)?;
+			let lib = with_state(|s| library_view(&s.store.lib))?;
+			Ok(json!({ "version": out.version, "changed": out.changed, "uploaded": out.uploaded, "lastSync": st.last_sync, "library": lib }))
+		}
+		Err(e) => {
+			st.last_error = Some(e.message.clone());
+			let _ = crate::sync::save(&dir, &st);
+			Err(e)
+		}
+	}
+}
+
 fn stations_view(s: &State) -> Result<Value, CoreError> {
 	let all = &s.stations.stations;
 	let v = |list: &[Station]| list.iter().map(|x| crate::stations::view(x, all)).collect::<Vec<_>>();
@@ -152,6 +180,18 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		// ---- browse ----
 		"search" => {
 			let mut page = api().search(&arg::<String>(a, "query")?, Filter::parse(opt_str(a, "filter").unwrap_or("all")), opt_str(a, "page"))?;
+			// DeArrow (opt-in): better titles from the community, run through the same title clean-up.
+			if with_state(|s| Ok(s.settings.settings.enabled("dearrow")))? {
+				let ids: Vec<String> = page.items.iter().filter_map(|i| if let crate::model::Item::Track(t) = i { Some(t.id.clone()) } else { None }).collect();
+				let titles = plugins::dearrow_titles(&api(), &ids);
+				for i in page.items.iter_mut() {
+					if let crate::model::Item::Track(t) = i {
+						if let Some(title) = titles.get(&t.id) {
+							t.title = crate::music::split_title(title, &t.artist).0;
+						}
+					}
+				}
+			}
 			with_state(|s| {
 				let st = &s.settings.settings;
 				page.items.retain(|i| match i {
@@ -679,6 +719,38 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"plugin.protv" => {
 			let name: String = arg::<Option<String>>(a, "name")?.unwrap_or_default();
 			Ok(Value::String(plugins::protv_playlist(&name, &arg::<Vec<Track>>(a, "tracks")?)))
+		}
+
+		// ---- Encrypted library sync (sync.rs): app ↔ desktop ↔ website ----
+		"sync.status" => {
+			let st = crate::sync::load(&data_dir());
+			Ok(json!({ "enabled": st.code.is_some(), "lastSync": st.last_sync, "version": st.version, "lastError": st.last_error, "items": st.snapshot.len() }))
+		}
+		"sync.code" => Ok(json!(crate::sync::load(&data_dir()).code)),
+		"sync.create" | "sync.join" => {
+			let code = if method == "sync.create" {
+				crate::sync::SyncKey::generate().code()
+			} else {
+				let raw: String = arg(a, "code")?;
+				crate::sync::SyncKey::parse(&raw).ok_or_else(|| CoreError::invalid("That isn't a sync code (it starts with BTS1-)"))?.code()
+			};
+			// A fresh device state: everything here counts as new and merges with the vault.
+			let st = crate::sync::State { code: Some(code.clone()), ..Default::default() };
+			crate::sync::save(&data_dir(), &st)?;
+			let out = run_sync()?;
+			Ok(json!({ "code": code, "result": out }))
+		}
+		"sync.now" => run_sync(),
+		"sync.leave" => {
+			let erase: bool = arg::<Option<bool>>(a, "erase")?.unwrap_or(false);
+			let st = crate::sync::load(&data_dir());
+			if erase {
+				if let Some(k) = st.code.as_deref().and_then(crate::sync::SyncKey::parse) {
+					api().request_auth("DELETE", &format!("/api/sync/{}", k.vault_id()), &k.auth(), None)?;
+				}
+			}
+			let _ = std::fs::remove_file(crate::sync::state_path(&data_dir()));
+			Ok(Value::Null)
 		}
 
 		// ---- BTLink: encrypted local-network sync (link/) ----

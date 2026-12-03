@@ -18,7 +18,9 @@ object PlayerHtml {
 <body>
 <div id="p"></div>
 <script>
-  var player = null, ready = false, pending = null, rate = 1, vol = 100, cc = null;
+  var player = null, ready = false, pending = null, rate = 1, vol = 100, cc = null, ccDefault = null;
+  // Captions on by default (Settings): show the viewer's language whenever a video has it.
+  function captionsDefault(lang) { ccDefault = lang || null; }
 
   function load(id, start, autoplay) {
     if (!ready) { pending = [id, start, autoplay]; return; }
@@ -64,7 +66,7 @@ object PlayerHtml {
         },
         onStateChange: function (e) {
           // Each new video starts at 1x; put the chosen speed back.
-          if (e.data == 1) { player.setPlaybackRate(rate); player.setVolume(vol); if (cc) captions(cc); }
+          if (e.data == 1) { player.setPlaybackRate(rate); player.setVolume(vol); if (cc) captions(cc); else if (ccDefault) captions(ccDefault); }
           Bridge.onState(e.data);
         },
         onError: function (e) { Bridge.onError(e.data); }

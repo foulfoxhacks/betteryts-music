@@ -49,6 +49,13 @@ pub const CATALOG: &[PluginInfo] = &[
 		default_enabled: true,
 	},
 	PluginInfo {
+		id: "dearrow",
+		name: "DeArrow titles",
+		description: "Replaces clickbait video titles with community-submitted ones (DeArrow, the same as on the website), in search results.",
+		category: "Player",
+		default_enabled: false,
+	},
+	PluginInfo {
 		id: "lyrics",
 		name: "Synced lyrics",
 		description: "Time-synced lyrics from LRCLIB in the player's Lyrics tab. Tap a line to jump to it.",
@@ -484,6 +491,8 @@ pub const SPONSOR_CATEGORIES: &[(&str, &str)] = &[
 	("interaction", "Like/subscribe reminders"),
 	("preview", "Previews and recaps"),
 	("filler", "Filler and tangents"),
+	("hook", "Hooks and greetings"),
+	("exclusive_access", "Exclusive-access notices"),
 ];
 
 /// Only known categories, de-duplicated; empty means the default.
@@ -530,6 +539,20 @@ pub fn parse_segments_for(v: &Value, categories: &[String]) -> Vec<Segment> {
 pub fn segments(api: &Api, id: &str, categories: &[String]) -> Result<Vec<Segment>, String> {
 	let cats = clean_categories(categories);
 	Ok(parse_segments_for(&api.get_json(&format!("/api/segments/{}", enc(id)), &[("categories", &cats.join(","))])?, &cats))
+}
+
+/// DeArrow titles for video IDs (the website's /api/branding batch), id → title. Missing or failed
+/// look-ups are simply absent; titles are cleaned like any other text from the network.
+pub fn dearrow_titles(api: &Api, ids: &[String]) -> std::collections::HashMap<String, String> {
+	let ids: Vec<&String> = ids.iter().filter(|i| i.len() == 11 && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).take(30).collect();
+	if ids.is_empty() {
+		return Default::default();
+	}
+	let joined = ids.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",");
+	let Ok(v) = api.get_json("/api/branding", &[("ids", &joined)]) else { return Default::default() };
+	v.as_object()
+		.map(|o| o.iter().filter_map(|(id, b)| b.get("title").and_then(Value::as_str).map(|t| (id.clone(), t.chars().filter(|c| !c.is_control()).take(200).collect::<String>().trim().to_string()))).filter(|(_, t)| !t.is_empty()).collect())
+		.unwrap_or_default()
 }
 
 pub fn dislikes(api: &Api, id: &str) -> Result<Value, String> {

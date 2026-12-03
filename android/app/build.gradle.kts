@@ -15,7 +15,9 @@ android {
         applicationId = "dev.foulfoxhacks.betteryts.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
+        // CI's main builds set BTM_VERSION_CODE (1000 + run number) so every published build is a
+        // higher version for the in-app updater; local builds use the base value.
+        versionCode = System.getenv("BTM_VERSION_CODE")?.toIntOrNull() ?: 14
         versionName = "0.10.0"
         // Built by ../scripts/build-core.ps1 into src/main/jniLibs.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }

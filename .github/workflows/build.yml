@@ -64,6 +64,9 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon assembleSideloadDebug assemblePlayDebug
       # Every build of main is also published as a release: signed APK and Play bundle.
+      - name: Version code for this build (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: echo "BTM_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
       - name: Restore release signing key (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
@@ -211,7 +214,7 @@ jobs:
           ls -la dist
           (cd dist && sha256sum * > SHA256SUMS.txt)
           version=$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts)
-          printf 'Version: %s\nBuild: %s\nCommit: %s\n' "$version" "${{ github.run_number }}" "$GITHUB_SHA" > dist/BUILD-INFO.txt
+          printf 'Version: %s\nVersionCode: %s\nBuild: %s\nCommit: %s\n' "$version" "$((1000 + GITHUB_RUN_NUMBER))" "${{ github.run_number }}" "$GITHUB_SHA" > dist/BUILD-INFO.txt
           echo "tag=v${version}-build.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           echo "name=BetterYTS Music ${version} (build ${{ github.run_number }})" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2

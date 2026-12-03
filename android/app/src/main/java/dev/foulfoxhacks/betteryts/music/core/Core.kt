@@ -170,6 +170,33 @@ object Core {
     suspend fun stationStop() = Stations.from(obj("station.stop"))
     suspend fun stations() = Stations.from(obj("stations.list"))
 
+    // ---- Encrypted library sync with the website and other devices (core/src/sync.rs) ----
+
+    data class SyncStatus(val enabled: Boolean, val lastSync: Long, val lastError: String?)
+
+    suspend fun syncStatus(): SyncStatus {
+        val o = obj("sync.status")
+        return SyncStatus(o.optBoolean("enabled"), o.optLong("lastSync"), o.str("lastError"))
+    }
+
+    suspend fun syncCode(): String? = request("sync.code") as? String
+
+    /** Turns sync on with a new code (null) or joins with an existing one; returns (code, library after the first sync). */
+    suspend fun syncStart(code: String?): Pair<String, Library?> {
+        val o = obj(if (code == null) "sync.create" else "sync.join", args("code" to code))
+        return (o.str("code") ?: "") to o.optJSONObject("result")?.optJSONObject("library")?.let(Library::from)
+    }
+
+    /** One sync round; returns the library afterwards and whether anything changed here. */
+    suspend fun syncNow(): Pair<Library?, Boolean> {
+        val o = obj("sync.now")
+        return o.optJSONObject("library")?.let(Library::from) to o.optBoolean("changed")
+    }
+
+    suspend fun syncLeave(erase: Boolean) {
+        request("sync.leave", args("erase" to erase))
+    }
+
     // ---- BTLink: encrypted local-network sync (core/src/link) ----
 
     /** Starts hosting; returns (invite, this device's fingerprint). */
