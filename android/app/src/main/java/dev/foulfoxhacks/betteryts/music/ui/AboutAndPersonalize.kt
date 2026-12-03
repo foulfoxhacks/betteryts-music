@@ -191,10 +191,12 @@ fun SyncCard(vm: AppViewModel) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var code by remember { mutableStateOf("") }
     var leaving by remember { mutableStateOf(false) }
+    var enablingHistory by remember { mutableStateOf(false) }
+    var erasingHistory by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshSync() }
     val s = vm.syncStatus
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Keep liked songs, playlists, followed artists, dislikes, history, hidden lists and smart playlists the same here, on the website (yts.foulfoxhacks.dev) and on your other devices. Listening history stays on this device. End-to-end encrypted: the server only stores what it can't read.", color = Brand.Muted, fontSize = 13.sp)
+        Text("Keep liked songs, playlists, followed artists, dislikes, hidden lists and smart playlists the same here, on the website and on your other devices. Listening history has separate, optional sharing controls below; local-file plays and listening statistics stay on this device. The server only stores encrypted data it can't read.", color = Brand.Muted, fontSize = 13.sp)
         if (!s.enabled) {
             BrandButton(if (vm.syncBusy) "Turning on…" else "Turn on sync", { vm.startSync(null) }, primary = true, enabled = !vm.syncBusy)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -226,6 +228,51 @@ fun SyncCard(vm: AppViewModel) {
                 }
             }
         }
+    }
+    Column(Modifier.fillMaxWidth().card().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Listening history sharing", color = Brand.Paper, fontWeight = FontWeight.Bold)
+        Text("A separate encrypted vault. Each device must opt in. Shares up to 300 recent YouTube plays; device files never leave this phone.", color = Brand.Muted, fontSize = 12.sp)
+        val history = vm.historySyncStatus
+        if (!s.enabled || !history.librarySyncEnabled) {
+            Text("Turn on library Sync before enabling history sharing.", color = Brand.Muted, fontSize = 12.sp)
+        } else if (!history.enabled) {
+            BrandButton(
+                if (vm.historySyncBusy) "Enabling…" else "Enable history sharing on this phone",
+                { enablingHistory = true },
+                primary = true,
+                enabled = !vm.historySyncBusy,
+            )
+        } else {
+            val last = if (history.lastSync == 0L) "not yet" else java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(history.lastSync))
+            Text("Sharing on · last synced $last", color = Brand.Paper, fontWeight = FontWeight.Bold)
+            history.lastError?.let { Text(it, color = Brand.Ember, fontSize = 12.sp) }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { BrandButton(if (vm.historySyncBusy) "Syncing…" else "Sync history now", { vm.syncHistoryNow() }, primary = true, enabled = !vm.historySyncBusy, icon = AppIcons.Refresh) }
+                item { BrandButton("Turn off here", { vm.disableHistorySync() }, enabled = !vm.historySyncBusy) }
+                item { BrandButton("Erase shared copy", { erasingHistory = true }, enabled = !vm.historySyncBusy) }
+            }
+        }
+        Text("Turning sharing off stops future uploads from this phone but does not delete the shared copy. Erasing the shared copy is separate; other opted-in devices may upload again.", color = Brand.Muted, fontSize = 11.sp)
+    }
+    if (enablingHistory) {
+        AlertDialog(
+            onDismissRequest = { enablingHistory = false },
+            containerColor = Brand.Raised,
+            title = { Text("Enable history sharing?", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
+            text = { Text("Upload this phone's current recent YouTube listening history to a separate encrypted vault for other devices that opt in. Local files and listening statistics are excluded. You can turn future sharing off later, but that will not erase the uploaded copy.", color = Brand.Paper) },
+            confirmButton = { TextButton(onClick = { enablingHistory = false; vm.enableHistorySync() }) { Text("Enable sharing", style = ButtonTextStyle, color = Brand.Gold) } },
+            dismissButton = { TextButton(onClick = { enablingHistory = false }) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
+        )
+    }
+    if (erasingHistory) {
+        AlertDialog(
+            onDismissRequest = { erasingHistory = false },
+            containerColor = Brand.Raised,
+            title = { Text("Erase shared history?", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
+            text = { Text("Permanently delete the separate encrypted history copy. This phone's local history stays. Other devices with sharing still enabled may upload their copy again.", color = Brand.Paper) },
+            confirmButton = { TextButton(onClick = { erasingHistory = false; vm.eraseHistorySync() }) { Text("Erase shared copy", style = ButtonTextStyle, color = Brand.Ember) } },
+            dismissButton = { TextButton(onClick = { erasingHistory = false }) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
+        )
     }
     if (leaving) {
         AlertDialog(
