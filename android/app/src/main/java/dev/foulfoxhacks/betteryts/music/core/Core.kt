@@ -246,6 +246,12 @@ object Core {
         return historySyncStatus()
     }
 
+    /** Explicitly starts a new remote history-vault baseline after an erase/expiry warning. */
+    suspend fun historySyncReset(): HistorySyncStatus {
+        obj("historySync.reset")
+        return historySyncStatus()
+    }
+
     suspend fun historySyncNow(): Pair<Library?, Boolean> {
         val o = obj("historySync.now")
         return o.optJSONObject("library")?.let(Library::from) to o.optBoolean("changed")
