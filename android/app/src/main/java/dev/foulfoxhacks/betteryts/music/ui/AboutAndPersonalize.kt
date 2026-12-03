@@ -237,6 +237,7 @@ fun SyncCard(vm: AppViewModel) {
         if (!s.enabled || !history.librarySyncEnabled) {
             Text("Turn on library Sync before enabling history sharing.", color = Brand.Muted, fontSize = 12.sp)
         } else if (!history.enabled) {
+            history.lastError?.let { Text(it, color = Brand.Ember, fontSize = 12.sp) }
             BrandButton(
                 if (vm.historySyncBusy) "Enabling…" else "Enable history sharing on this phone",
                 { enablingHistory = true },
