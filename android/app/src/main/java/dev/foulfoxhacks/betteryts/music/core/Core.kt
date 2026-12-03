@@ -81,12 +81,13 @@ object Core {
 
     suspend fun queueGet() = queue("get")
     /** `remember` keeps the queue being replaced in "Previous queues". */
-    suspend fun queueSet(tracks: List<Track>, start: Int, shuffle: Boolean, remember: Boolean = false) = queue("set", args("tracks" to Track.array(tracks), "start" to start, "shuffle" to shuffle, "remember" to remember))
+    suspend fun queueSet(tracks: List<Track>, start: Int, shuffle: Boolean, remember: Boolean = false, radio: Boolean = false) = queue("set", args("tracks" to Track.array(tracks), "start" to start, "shuffle" to shuffle, "remember" to remember, "radio" to radio))
     suspend fun queueNext(user: Boolean) = queue("next", args("user" to user))
     suspend fun queuePrevious() = queue("previous")
     suspend fun queueJump(position: Int) = queue("jump", args("position" to position))
     suspend fun queueAdd(track: Track) = queue("add", args("track" to track.toJson()))
-    suspend fun queueAddAll(tracks: List<Track>) = queue("addAll", args("tracks" to Track.array(tracks)))
+    suspend fun queueAddAll(tracks: List<Track>, expectedGeneration: Long? = null) =
+        queue("addAll", args("tracks" to Track.array(tracks), "expectedGeneration" to expectedGeneration))
     suspend fun queuePlayNext(track: Track) = queue("playNext", args("track" to track.toJson()))
     suspend fun queueRemove(position: Int) = queue("remove", args("position" to position))
     suspend fun queueMove(from: Int, to: Int) = queue("move", args("from" to from, "to" to to))

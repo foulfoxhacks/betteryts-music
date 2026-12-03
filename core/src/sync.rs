@@ -599,7 +599,66 @@ pub fn erase(api: &Api, state: &mut SyncState) -> Result<(), String> {
 /// Applies a merged backup: the synced sections become exactly what the merge decided, so
 /// removals on another device reach this one. Play statistics, pins and the queue stay.
 pub fn apply(merged: &Value, store: &mut Store, settings: &mut Settings) -> Result<(), String> {
-	backup::import_with(&merged.to_string(), store, settings, Mode::Sync)?;
+	let old = store.lib.clone();
+	let local = |id: &str| id.starts_with("local:");
+	let mut scratch = Store::in_memory();
+	scratch.lib = old.clone();
+	let mut updated_settings = settings.clone();
+	scratch.lib.smart.clear();
+	scratch.lib.disliked.clear();
+	if merged.get("settings").is_some() {
+		updated_settings.set_hidden(&[], &[]);
+		updated_settings.sponsor_categories.clear();
+	}
+	backup::import_with(&merged.to_string(), &mut scratch, &mut updated_settings, Mode::Replace)?;
+	// History is local, including device files and entries beyond the backup's limit.
+	scratch.lib.history = old.history;
+	for t in old.favorites.into_iter().filter(|t| local(&t.id)).rev() {
+		if !scratch.lib.favorites.iter().any(|x| x.id == t.id) { scratch.lib.favorites.insert(0, t); }
+	}
+	for t in old.disliked.into_iter().filter(|t| local(&t.id)).rev() {
+		if !scratch.lib.disliked.iter().any(|x| x.id == t.id) { scratch.lib.disliked.insert(0, t); }
+	}
+	// Keep stable local IDs and device-file tracks for playlists that survived the merge.
+	// Fresh IDs must not collide with an existing ID that is restored later.
+	let reserved: std::collections::HashSet<String> = old.playlists.iter().map(|p| p.id.clone()).collect();
+	let mut assigned = std::collections::HashSet::new();
+	for p in &mut scratch.lib.playlists {
+		if let Some(previous) = old.playlists.iter().find(|old| backup::playlist_id(old) == backup::playlist_id(p)) {
+			p.id = previous.id.clone();
+			p.source = previous.source.clone();
+			assigned.insert(p.id.clone());
+			for (i, t) in previous.tracks.iter().enumerate().filter(|(_, t)| local(&t.id)) {
+				if !p.tracks.iter().any(|x| x.id == t.id) {
+					p.tracks.insert(i.min(p.tracks.len()), t.clone());
+				}
+			}
+		} else {
+			while reserved.contains(&p.id) || assigned.contains(&p.id) { p.id.push('x'); }
+			assigned.insert(p.id.clone());
+		}
+	}
+	// A remote deletion cannot carry device files. Keep those in a local-only playlist.
+	for previous in &old.playlists {
+		if scratch.lib.playlists.iter().any(|x| backup::playlist_id(x) == backup::playlist_id(previous)) { continue; }
+		let local_tracks: Vec<_> = previous.tracks.iter().filter(|t| local(&t.id)).cloned().collect();
+		if !local_tracks.is_empty() {
+			let mut p = previous.clone();
+			p.tracks = local_tracks;
+			p.source = Some("local-only:sync-deletion".into());
+			scratch.lib.playlists.push(p);
+		}
+	}
+	// Smart playlists sync by name; keep their device IDs so pinned shortcuts still resolve.
+	for smart in &mut scratch.lib.smart {
+		if let Some(previous) = old.smart.iter().find(|s| s.name.eq_ignore_ascii_case(&smart.name)) {
+			smart.id = previous.id.clone();
+		}
+	}
+	scratch.lib.pinned = old.pinned;
+
+	store.lib = scratch.lib;
+	*settings = updated_settings;
 	Ok(())
 }
 
@@ -867,6 +926,52 @@ mod tests {
 		assert_eq!(store.lib.history[0].track.id, "local:42", "applying sync keeps device history");
 		assert_eq!(settings.hidden_channels, ["Only this"]);
 		assert_eq!(settings.sponsor_categories, ["sponsor"]);
+	}
+
+	#[test]
+	fn applying_merge_preserves_device_tracks_history_and_playlist_identity() {
+		let local: crate::model::Track = serde_json::from_value(json!({"id":"local:4","title":"Device","artist":"A"})).unwrap();
+		let online: crate::model::Track = serde_json::from_value(json!({"id":"dQw4w9WgXcQ","title":"Online","artist":"B"})).unwrap();
+		let mut store = Store::in_memory();
+		let mut settings = Settings::default();
+		store.lib.toggle_favorite(local.clone());
+		store.lib.add_history(local.clone(), 123);
+		let original = store.lib.create_playlist("Keep", vec![local.clone(), online]).unwrap();
+		store.lib.playlist_mut(&original.id).unwrap().source = Some("youtube:PLseed".into());
+		let smart = store.lib.save_smart("Recent", crate::smart::Rule::default()).unwrap();
+		store.lib.pinned.push(format!("smart:{}", smart.id));
+		let merged = crate::backup::export(&store.lib, &settings, "test", 0);
+		apply(&merged, &mut store, &mut settings).unwrap();
+		assert_eq!(store.lib.favorites[0].id, "local:4");
+		assert_eq!(store.lib.history[0].track.id, "local:4");
+		let p = &store.lib.playlists[0];
+		assert_eq!(p.id, original.id);
+		assert_eq!(p.source.as_deref(), Some("youtube:PLseed"));
+		assert_eq!(store.lib.smart[0].id, smart.id);
+		assert_eq!(store.lib.pinned[0], format!("smart:{}", smart.id));
+		assert_eq!(p.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["local:4", "dQw4w9WgXcQ"]);
+		let roundtrip = crate::backup::export(&store.lib, &settings, "test", 0);
+		assert_eq!(items(&roundtrip).keys().collect::<Vec<_>>(), items(&merged).keys().collect::<Vec<_>>());
+		let before = store.lib.clone();
+		assert!(apply(&json!({"format":"bad"}), &mut store, &mut settings).is_err());
+		assert_eq!(store.lib, before);
+		let mut deleted = merged;
+		deleted["library"]["playlists"] = json!([]);
+		apply(&deleted, &mut store, &mut settings).unwrap();
+		let p = &store.lib.playlists[0];
+		assert_eq!(p.source.as_deref(), Some("local-only:sync-deletion"));
+		assert_eq!(p.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["local:4"]);
+	}
+
+	#[test]
+	fn imported_remote_playlist_keeps_its_shared_identity() {
+		let merged = backup(vec![], vec![json!({"id":"premote","name":"Remote","items":[t("dQw4w9WgXcQ")]})]);
+		let mut store = Store::in_memory();
+		let mut settings = Settings::default();
+		apply(&merged, &mut store, &mut settings).unwrap();
+		let exported = crate::backup::export(&store.lib, &settings, "test", 0);
+		assert_eq!(exported["library"]["playlists"][0]["id"], "premote");
+		assert!(items(&exported).contains_key("p:premote"));
 	}
 
 	#[test]

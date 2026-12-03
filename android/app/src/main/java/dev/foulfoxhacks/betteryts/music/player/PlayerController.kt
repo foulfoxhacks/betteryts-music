@@ -266,8 +266,13 @@ class PlayerController(context: Context) {
             }
         }
         webViewClient = object : WebViewClient() {
-            // Links inside the player (YouTube logo, "watch on YouTube") must not navigate the player away.
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            // Keep the local player page in place, but allow YouTube to load its embed frame.
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val uri = request.url
+                return request.isForMainFrame || uri.scheme != "https" ||
+                    uri.host !in EMBED_HOSTS || uri.port !in listOf(-1, 443) ||
+                    !uri.path.orEmpty().startsWith("/embed/")
+            }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 if (pageLoaded) return
@@ -280,7 +285,7 @@ class PlayerController(context: Context) {
         // Background play: when the app is hidden the WebView reports the page as hidden, and the
         // embed may pause itself. In YouTube's embed frame only, keep reporting "visible".
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(this, VISIBILITY_SHIM, setOf("https://www.youtube-nocookie.com", "https://www.youtube.com"))
+            WebViewCompat.addDocumentStartJavaScript(this, VISIBILITY_SHIM, EMBED_HOSTS.map { "https://$it" }.toSet())
         }
         // The https base URL gives the embed an origin/referrer; YouTube refuses embeds without one.
         loadDataWithBaseURL(PlayerHtml.ORIGIN + "/", PlayerHtml.PAGE, "text/html", "utf-8", null)
@@ -292,6 +297,8 @@ class PlayerController(context: Context) {
     private fun reportEnded(id: String, why: String) {
         if (endedFor == id) return
         endedFor = id
+        playing = false
+        buffering = false
         move(PlayState.Ended, "ended ($why)")
         Log.i(TAG, "ended ($why) $id")
         listener?.onEnded(id)
@@ -305,7 +312,7 @@ class PlayerController(context: Context) {
     private val endWatchdog = Runnable {
         watchdogArmed = false
         val id = currentId ?: return@Runnable
-        if (!local && duration > 1f && position >= duration - 0.5f) reportEnded(id, "watchdog")
+        if (!local && playing && !seeking && duration > 1f && position >= duration - 0.5f) reportEnded(id, "watchdog")
     }
 
     fun load(id: String, startSeconds: Float = 0f, autoplay: Boolean = true) {
@@ -318,12 +325,14 @@ class PlayerController(context: Context) {
         autoOnFor = null
         position = startSeconds
         duration = 0f
+        playing = false
+        buffering = false
         startedFor = null
         main.removeCallbacks(ticker)
         move(PlayState.Loading, if (DeviceMusic.isLocal(id)) "load device file" else if (autoplay) "load" else "cue (paused)")
         if (DeviceMusic.isLocal(id)) {
             // Silence the embed first; the two players never play at once.
-            if (!local) js("pause()")
+            if (!local) js("clearEmbed()")
             local = true
             playing = false
             val p = exo()
@@ -475,6 +484,9 @@ class PlayerController(context: Context) {
             if (local) return@post
             Log.w(TAG, "player error $code for $currentId")
             playing = false
+            buffering = false
+            main.removeCallbacks(endWatchdog)
+            watchdogArmed = false
             move(if (code == 101 || code == 150 || code == 152 || code == 153) PlayState.Blocked else PlayState.Failed, "embed error $code")
             listener?.onError(currentId, code)
         }
@@ -490,7 +502,7 @@ class PlayerController(context: Context) {
                     endedFor = null // replaying from the start (repeat one) may end again
                     main.removeCallbacks(endWatchdog)
                     watchdogArmed = false
-                } else if (seconds >= total - 0.5 && endedFor != id && !watchdogArmed) {
+                } else if (playing && !seeking && seconds >= total - 0.5 && endedFor != id && !watchdogArmed) {
                     watchdogArmed = true
                     main.postDelayed(endWatchdog, 2_000)
                 }
@@ -501,6 +513,10 @@ class PlayerController(context: Context) {
 
     companion object {
         private const val TAG = "BTMPlayer"
+        private val EMBED_HOSTS = setOf("www.youtube-nocookie.com", "www.youtube.com")
+        const val EMBED_UNAVAILABLE = 9002
+
+        fun isEmbedFailure(code: Int) = code == 153 || code == EMBED_UNAVAILABLE
 
         /** Native player failure on a device file (not a YouTube code). */
         const val FILE_ERROR = 9001
@@ -529,7 +545,9 @@ class PlayerController(context: Context) {
             5 -> "The player couldn't play that song."
             100 -> "That song was removed or made private."
             101, 150 -> "The uploader doesn't allow this song in other apps. Skipping."
-            152, 153 -> "YouTube refused to load the player. Skipping."
+            152 -> "YouTube refused to play this video. Skipping."
+            153 -> "YouTube couldn't verify the in-app player."
+            EMBED_UNAVAILABLE -> "Couldn't connect to the video player. Check your connection and reopen the app."
             FILE_ERROR -> "That file is missing or can't be played. Skipping."
             else -> "Couldn't play that song (error $code). Skipping."
         }

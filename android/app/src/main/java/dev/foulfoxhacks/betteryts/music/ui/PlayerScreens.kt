@@ -31,6 +31,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -157,6 +158,16 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
 
         Column(Modifier.fillMaxSize().padding(top = top)) {
             PlayerTopBar(vm, track)
+            if (!track.isLocal) {
+                Row(
+                    Modifier.fillMaxWidth().height(PLAYER_MODE_BAR),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(selected = vm.songView, onClick = { vm.selectSongView(true) }, label = { Text("Song") })
+                    FilterChip(selected = !vm.songView, onClick = { vm.selectSongView(false) }, label = { Text("Video") })
+                }
+            }
             Spacer(Modifier.height(videoHeight))
 
             if (tab == PlayerTab.Lyrics) LyricsAutoScroll(vm, player, track, list, lyricLine)
@@ -297,6 +308,9 @@ private fun PlayerTopBar(vm: AppViewModel, track: Track) {
                 DropdownMenuItem(text = { Text("Sound, captions, output…", color = Brand.Paper) }, onClick = { menu = false; vm.soundOpen = true })
                 DropdownMenuItem(text = { Text(if (vm.lan == null) "Link nearby devices…" else "Linked devices…", color = Brand.Paper) }, onClick = { menu = false; vm.lanOpen = true })
                 DropdownMenuItem(text = { Text("Add to playlist…", color = Brand.Paper) }, onClick = { menu = false; vm.playlistPickerFor = track })
+                if (!track.isLocal && vm.room == null) {
+                    DropdownMenuItem(text = { Text("Start radio", color = Brand.Paper) }, onClick = { menu = false; vm.startRadio(track) })
+                }
                 if (!track.isLocal) DropdownMenuItem(text = { Text("Share", color = Brand.Paper) }, onClick = { menu = false; vm.share(track) })
                 if (vm.pluginOn("together") && vm.room == null) {
                     DropdownMenuItem(text = { Text("Start listening together", color = Brand.Paper) }, onClick = { menu = false; vm.startTogether() })

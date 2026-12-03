@@ -34,7 +34,13 @@
 <main id="main" tabindex="-1"></main>
 
 <section id="right" aria-label="Now playing">
-  <div id="video"><div id="yt"></div></div>
+  <div id="video">
+    <div class="player-modes" role="group" aria-label="Player mode">
+      <button id="mode-song" class="pill" aria-pressed="false">Song</button>
+      <button id="mode-video" class="pill" aria-pressed="true">Video</button>
+    </div>
+    <div class="video-stage"><img id="song-art" src="logo.png" alt=""><div class="video-frame"><div id="yt"></div></div></div>
+  </div>
   <div class="now-info">
     <b id="nowTitle">Nothing playing</b>
     <a id="nowArtist" href="#" class="muted"></a>

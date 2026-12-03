@@ -19,7 +19,7 @@ pub const FORMAT: &str = "betteryts-backup";
 pub const MUSIC_SCHEMA: u64 = 1;
 const MAX_BYTES: usize = 5_000_000;
 
-fn is_video_id(s: &str) -> bool {
+pub(crate) fn is_video_id(s: &str) -> bool {
 	s.len() == 11 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
@@ -53,6 +53,11 @@ fn iso(ms: u64) -> String {
 	format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+pub(crate) fn playlist_id(p: &crate::library::UserPlaylist) -> String {
+	let id = p.source.as_deref().and_then(|s| s.strip_prefix("backup:")).unwrap_or(&p.id);
+	id.chars().filter(char::is_ascii_alphanumeric).take(16).collect::<String>().to_lowercase()
+}
+
 fn video(t: &Track) -> Value {
 	json!({
 		"id": t.id,
@@ -83,13 +88,6 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 pub fn export(lib: &Library, settings: &Settings, app_version: &str, now_ms: u64) -> Value {
 	export_with_queue(lib, settings, app_version, now_ms, &[])
-}
-
-/// A playlist's ID in backups and sync: the ID it came with (so re-imports and other devices match
-/// it), or this device's own ID made backup-safe.
-pub fn sync_id(p: &crate::library::UserPlaylist) -> String {
-	let raw = p.source.as_deref().and_then(|s| s.strip_prefix("backup:")).unwrap_or(&p.id);
-	raw.chars().filter(char::is_ascii_alphanumeric).take(16).collect::<String>().to_lowercase()
 }
 
 /// The website's SponsorBlock setting is a map of category → skip; the app keeps a list.
@@ -126,7 +124,7 @@ pub fn export_with_queue(lib: &Library, settings: &Settings, app_version: &str, 
 				v
 			}).collect::<Vec<_>>(),
 			"playlists": lib.playlists.iter().map(|p| json!({
-				"id": sync_id(p),
+				"id": playlist_id(p),
 				"name": p.name,
 				"items": p.tracks.iter().map(video).collect::<Vec<_>>(),
 				"createdAt": p.created_at,
@@ -303,7 +301,7 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 	// Everything is parsed and checked; only now is the library touched.
 	if mode == Mode::Sync {
 		let incoming: HashSet<String> = playlists.iter().map(|(id, _, _)| id.clone()).collect();
-		let gone: Vec<String> = store.lib.playlists.iter().filter(|p| !incoming.contains(&sync_id(p))).map(|p| p.id.clone()).collect();
+		let gone: Vec<String> = store.lib.playlists.iter().filter(|p| !incoming.contains(&playlist_id(p))).map(|p| p.id.clone()).collect();
 		for id in gone {
 			store.lib.delete_playlist(&id);
 		}
@@ -317,6 +315,7 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 		store.lib.playlists.clear();
 		store.lib.followed.clear();
 		store.lib.history.clear();
+		store.lib.disliked = list(lib, "disliked").iter().filter_map(track).collect();
 		store.lib.pinned = keep_pins;
 	}
 
@@ -328,10 +327,11 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 	sum.duplicates = (n_liked - yt.favorites_added) + (n_followed - yt.artists_added);
 	for (id, name, tracks) in playlists {
 		let source = format!("backup:{id}");
-		let matches = |p: &crate::library::UserPlaylist| p.source.as_deref() == Some(source.as_str()) || (mode == Mode::Sync && sync_id(p) == id);
+		let matches = |p: &crate::library::UserPlaylist| p.source.as_deref() == Some(source.as_str()) || ((mode == Mode::Sync || v.get("site").and_then(Value::as_str).is_some_and(|s| s.starts_with("music-"))) && playlist_id(p) == id);
 		if let Some(p) = store.lib.playlists.iter_mut().find(|p| matches(p)) {
 			p.name = name;
-			p.tracks = tracks;
+			let mut seen = std::collections::HashSet::new();
+			p.tracks = tracks.into_iter().filter(|t| seen.insert(t.id.clone())).take(crate::library::MAX_PLAYLIST_TRACKS).collect();
 			sum.playlists_updated += 1;
 		} else if let Some(p) = store.lib.create_playlist(&name, tracks) {
 			if let Some(mine) = store.lib.playlist_mut(&p.id) {
@@ -465,6 +465,16 @@ mod tests {
 	}
 
 	#[test]
+	fn importing_own_backup_does_not_duplicate_playlist() {
+		let mut store = Store::in_memory();
+		let original = store.lib.create_playlist("Original", vec![t("dQw4w9WgXcQ")]).unwrap();
+		let text = export(&store.lib, &Settings::default(), "test", 0).to_string();
+		import(&text, &mut store, &mut Settings::default()).unwrap();
+		assert_eq!(store.lib.playlists.len(), 1);
+		assert_eq!(store.lib.playlists[0].id, original.id);
+	}
+
+	#[test]
 	fn replace_mode_swaps_the_library_but_keeps_stats() {
 		let mut a = Store::in_memory();
 		a.lib.toggle_favorite(t("jNQXAC9IVRw"));
@@ -508,7 +518,7 @@ mod tests {
 		let drop = s.lib.create_playlist("Drop", vec![]).unwrap();
 		s.lib.toggle_pin(&format!("playlist:{}", keep.id));
 		s.lib.toggle_dislike(t("jNQXAC9IVRw"));
-		let keep_sid = sync_id(&keep);
+		let keep_sid = playlist_id(&keep);
 		let _ = drop;
 		let merged = json!({
 			"format": "betteryts-backup", "version": 1,

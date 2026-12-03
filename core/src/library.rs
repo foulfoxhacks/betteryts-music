@@ -213,6 +213,7 @@ impl Library {
 		} else if self.favorites.len() >= MAX_FAVORITES {
 			false
 		} else {
+			self.disliked.retain(|t| t.id != track.id);
 			self.favorites.insert(0, track);
 			true
 		}
@@ -510,6 +511,11 @@ impl Library {
 		}
 		let tracks = self.playlists.iter().find(|p| p.id == source)?.tracks.clone();
 		self.playlists.iter().find(|p| p.id == target)?;
+		let target_tracks = &self.playlists.iter().find(|p| p.id == target)?.tracks;
+		let missing = tracks.iter().filter(|t| !target_tracks.iter().any(|x| x.id == t.id)).map(|t| &t.id).collect::<std::collections::HashSet<_>>().len();
+		if delete_source && missing > MAX_PLAYLIST_TRACKS.saturating_sub(target_tracks.len()) {
+			return None;
+		}
 		let added = self.add_many_to_playlist(target, tracks);
 		if delete_source {
 			self.delete_playlist(source);
@@ -906,6 +912,19 @@ mod tests {
 		l.add_listened("a", 50, Some(900));
 		l.record_skip("a", Some(900));
 		assert_eq!(l, before, "nothing is recorded while stats are off");
+	}
+
+	#[test]
+	fn liking_clears_dislike_and_full_merge_keeps_source() {
+		let mut lib = Library::default();
+		let liked = t("liked");
+		lib.toggle_dislike(liked.clone());
+		lib.toggle_favorite(liked.clone());
+		assert!(lib.is_favorite("liked") && !lib.is_disliked("liked"));
+		let full = lib.create_playlist("Full", (0..MAX_PLAYLIST_TRACKS).map(|i| t(&i.to_string())).collect()).unwrap();
+		let source = lib.create_playlist("Source", vec![liked]).unwrap();
+		assert_eq!(lib.merge_playlists(&full.id, &source.id, true), None);
+		assert_eq!(lib.playlists.iter().find(|p| p.id == source.id).unwrap().tracks.len(), 1);
 	}
 
 	#[test]

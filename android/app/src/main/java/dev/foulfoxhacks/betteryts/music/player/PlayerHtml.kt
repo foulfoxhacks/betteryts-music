@@ -9,6 +9,7 @@ object PlayerHtml {
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
@@ -25,13 +26,34 @@ object PlayerHtml {
   // Captions on by default (Settings): show the viewer's language whenever a video has it.
   function captionsDefault(lang) { ccDefault = lang || null; }
 
+  var unavailable = false;
+  var startupTimer = setTimeout(failStartup, 15000);
+  function failStartup() {
+    if (ready || unavailable) return;
+    unavailable = true;
+    clearTimeout(startupTimer);
+    if (pending) { pending[2] = false; Bridge.onError(${PlayerController.EMBED_UNAVAILABLE}); }
+  }
+
   function load(id, start, autoplay) {
+    if (unavailable) { pending = [id, start, false]; Bridge.onError(${PlayerController.EMBED_UNAVAILABLE}); return; }
     if (!ready) { pending = [id, start, autoplay]; return; }
     var o = { videoId: id, startSeconds: start || 0 };
     if (autoplay) player.loadVideoById(o); else player.cueVideoById(o);
   }
-  function play() { if (ready) player.playVideo(); }
-  function pause() { if (ready) player.pauseVideo(); }
+  function play() {
+    if (unavailable) { Bridge.onError(${PlayerController.EMBED_UNAVAILABLE}); return; }
+    if (ready) player.playVideo();
+    else if (pending) pending[2] = true;
+  }
+  function pause() {
+    if (ready) player.pauseVideo();
+    else if (pending) pending[2] = false;
+  }
+  function clearEmbed() {
+    pending = null;
+    if (ready) player.stopVideo();
+  }
   function seek(t) { if (ready) player.seekTo(t, true); }
   function volume(v) { vol = v; if (ready) player.setVolume(v); }
   // Captions: list the video's tracks (reported through Bridge.onCaptions), or show one / none.
@@ -63,7 +85,9 @@ object PlayerHtml {
       playerVars: { playsinline: 1, controls: 0, rel: 0, iv_load_policy: 3, fs: 0, disablekb: 1, origin: '$ORIGIN' },
       events: {
         onReady: function () {
+          clearTimeout(startupTimer);
           ready = true;
+          unavailable = false;
           Bridge.onReady();
           if (pending) { load(pending[0], pending[1], pending[2]); pending = null; }
         },
@@ -82,6 +106,7 @@ object PlayerHtml {
 
   var tag = document.createElement('script');
   tag.src = 'https://www.youtube.com/iframe_api';
+  tag.onerror = failStartup;
   document.head.appendChild(tag);
 </script>
 </body>

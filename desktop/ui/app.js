@@ -95,6 +95,8 @@ window.addEventListener('blur', hideCtx);
 // ---------- YouTube player (official IFrame API; always visible, at least 200×200) ----------
 let yt = null, ytReady = false, pendingLoad = null, playing = false, duration = 0, position = 0, endedFor = null;
 let segments = [], listened = 0, listenStart = 0, listenFor = null, sleepAt = 0, sleepEndOfSong = false;
+const failedTracks = new Set();
+let loadEpoch = 0, recordedEpoch = -1;
 window.onYouTubeIframeAPIReady = () => {
   yt = new YT.Player('yt', {
     host: 'https://www.youtube-nocookie.com',
@@ -109,7 +111,17 @@ window.onYouTubeIframeAPIReady = () => {
         if (e.data === 0) onEnded();
         pushMedia();
       },
-      onError: (e) => { toast(e.data === 101 || e.data === 150 ? 'The uploader doesn\'t allow this song in other apps. Skipping.' : `Couldn't play that song (error ${e.data}). Skipping.`); setTimeout(() => next(false), 1500); },
+      onError: () => {
+        const id = queue.current?.id, epoch = loadEpoch;
+        if (!id || lan?.role === 'member') return;
+        failedTracks.add(id);
+        if (queue.tracks.every((t) => failedTracks.has(t.id))) {
+          toast("Couldn't play any songs in this queue.");
+          return;
+        }
+        toast("Couldn't play this song. Skipping.");
+        setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) next(true, false); }, 1500);
+      },
     },
   });
   setInterval(tick, 500);
@@ -117,6 +129,7 @@ window.onYouTubeIframeAPIReady = () => {
 { const s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api'; s.onerror = () => toast('Couldn\'t reach YouTube\'s player. Check your connection.'); document.head.append(s); }
 
 function load(id, autoplay = true, start = 0) {
+  loadEpoch++;
   endedFor = null;
   if (!ytReady) { pendingLoad = [id, autoplay, start]; return; }
   if (autoplay) yt.loadVideoById({ videoId: id, startSeconds: start }); else yt.cueVideoById({ videoId: id, startSeconds: start });
@@ -161,15 +174,34 @@ $('speed').value = prefs.speed || '1';
 $('speed').addEventListener('change', () => { prefs.speed = $('speed').value; savePrefs(); if (ytReady) yt.setPlaybackRate(Number($('speed').value)); });
 
 // ---------- queue and playback ----------
-async function setQueue(q) { queue = q; renderNow(); renderRight(); if (route.view === 'queue') render(); topUp(); }
+function saveQueue() {
+  try {
+    if (!queue.tracks.length) localStorage.removeItem('playQueue');
+    else {
+      const { tracks, position, repeat, shuffle, originalOrder } = queue;
+      localStorage.setItem('playQueue', JSON.stringify({ tracks, position, repeat, shuffle, originalOrder }));
+    }
+  } catch (e) { /* storage may be unavailable */ }
+}
+async function setQueue(q) { queue = q; saveQueue(); renderNow(); renderRight(); if (route.view === 'queue') render(); topUp(); }
 async function playList(tracks, start = 0, shuffle = false) {
   tracks = tracks.filter((t) => t && t.id);
   if (!tracks.length) { toast('Nothing to play'); return; }
+  failedTracks.clear();
+  const request = ++radioRequest, stop = station || pendingRadio !== null;
+  pendingRadio = request;
+  waitingForRadio = null;
   try {
-    if (station) { await core('station.stop'); station = null; }
-    await setQueue(await core('queue.set', { tracks, start, shuffle }));
-    playCurrent();
-  } catch (e) { fail(e); }
+    if (stop) await core('station.stop');
+    if (request !== radioRequest) return;
+    const q = await core('queue.set', { tracks, start, shuffle });
+    if (request !== radioRequest) return;
+    station = null;
+    pendingRadio = null;
+    await setQueue(q);
+    if (request === radioRequest) playCurrent();
+  } catch (e) { if (request === radioRequest) fail(e); }
+  finally { if (pendingRadio === request) pendingRadio = null; }
 }
 function flushListen() {
   const t = listenFor;
@@ -189,20 +221,25 @@ function playCurrent(start = 0) {
     lanSend({ type: 'custom', data: JSON.stringify({ title: t.title, artist: t.artist }) }, 0);
     lanSend({ type: 'load', id: t.id, position: 0 }, 0);
     lanSend({ type: 'play', position: 0 }, 700);
-    setTimeout(() => ytReady && yt.playVideo(), 700);
+    const epoch = loadEpoch;
+    setTimeout(() => { if (epoch === loadEpoch && ytReady && lan?.role === 'host') yt.playVideo(); }, 700);
   } else load(t.id, true, start);
   renderNow(); renderRight(); renderSideRecent();
 }
-async function next(user = true) {
+async function next(user = true, feedback = user) {
+  if (lan?.role === 'member') return;
   if (!user && sleepEndOfSong) { sleepEndOfSong = false; toast('Sleep timer: stopped at the end of the song'); return; }
   try {
-    if (user && station && queue.current && position < 30) core('station.feedback', { track: queue.current, kind: 'skip' }).catch(() => {});
+    if (feedback && station && queue.current && position < 30) core('station.feedback', { track: queue.current, kind: 'skip' }).catch(() => {});
     const q = await core('queue.next', { user }); await setQueue(q);
-    if (!q.ended) playCurrent(); else toast('End of the queue');
+    if (!q.ended) playCurrent();
+    else if (!user && pendingRadio !== null) waitingForRadio = q.current?.id;
+    else toast('End of the queue');
   } catch (e) { fail(e); }
 }
 async function previous() {
-  if (position > 4 && ytReady) { yt.seekTo(0, true); return; }
+  if (position > 4 && ytReady) { seekTo(0); return; }
+  if (lan?.role === 'member') return;
   try { await setQueue(await core('queue.previous')); playCurrent(); } catch (e) { fail(e); }
 }
 function togglePlay() {
@@ -215,7 +252,9 @@ function togglePlay() {
 }
 async function onStarted() {
   const t = queue.current; if (!t) return;
-  if (listenFor?.id === t.id) return; // resumed after a pause
+  if (lan?.role === 'member' || recordedEpoch === loadEpoch) return;
+  recordedEpoch = loadEpoch;
+  failedTracks.clear();
   if (isDisliked(t.id)) { toast('Skipped a song you disliked'); next(false); return; }
   listenFor = t; listened = 0; listenStart = Date.now();
   try { library = (await core('library.played', { track: t, hour: new Date().getHours(), day: today() })).library; renderSideRecent(); } catch (e) { /* stats are best-effort */ }
@@ -225,35 +264,60 @@ async function onStarted() {
   if (rtab === 'lyrics' || route.view === 'lyrics') loadLyrics(t);
   scheduleSync();
 }
-function onEnded() { const id = queue.current?.id; if (!id || endedFor === id) return; endedFor = id; next(false); }
+function onEnded() { if (lan?.role === 'member') return; const id = queue.current?.id; if (!id || endedFor === id) return; endedFor = id; next(false); }
 
 // Autoplay: with 3 or fewer songs left, the station (or a new one from this song) adds more.
-let topping = false;
+let radioRequest = 0, pendingRadio = null, waitingForRadio = null;
 async function topUp() {
-  const cur = queue.current;
-  if (!cur || topping || prefs.autoplay === false || !pluginOn('radio') || queue.repeat !== 'off' || queue.tracks.length - 1 - queue.position > 3) return;
-  topping = true;
+  const { current: cur, generation } = queue;
+  if (!cur || pendingRadio !== null || lan?.role === 'member' || (!station && (prefs.autoplay === false || !pluginOn('radio'))) || queue.repeat !== 'off' || queue.tracks.length - 1 - queue.position > 3) return;
+  const request = radioRequest;
+  pendingRadio = request;
   try {
     const page = station ? await core('station.more') : await core('station.start', { kind: 'track', id: cur.id, title: cur.title, art: art(cur) });
+    if (request !== radioRequest || generation !== queue.generation || lan?.role === 'member') return;
     station = page.station;
     const have = new Set(queue.tracks.map((t) => t.id));
-    const fresh = page.tracks.filter((t) => !have.has(t.id) && !t.live);
-    if (fresh.length) { queue = await core('queue.addAll', { tracks: fresh }); renderRight(); }
-  } catch (e) { /* no radio this time */ } finally { topping = false; }
+    const fresh = page.tracks.filter((t) => !t.live && !have.has(t.id) && have.add(t.id));
+    if (fresh.length) {
+      const q = await core('queue.addAll', { tracks: fresh, expectedGeneration: generation });
+      if (request !== radioRequest) return;
+      queue = q; saveQueue(); renderNow(); renderRight();
+      if (waitingForRadio === q.current?.id && q.position + 1 < q.tracks.length) {
+        waitingForRadio = null;
+        pendingRadio = null;
+        await next(false);
+      }
+    }
+  } catch (e) { /* radio is optional */ }
+  finally { if (pendingRadio === request) pendingRadio = null; }
 }
-async function startStation(kind, id, title, image, seed, tracks) {
+
+async function replaceStation(method, args, seed) {
+  if (lan?.role === 'member') return;
+  const request = ++radioRequest;
+  pendingRadio = request;
+  waitingForRadio = null;
   try {
     toast('Starting radio…');
-    const page = await core('station.start', { kind, id, title, art: image, tracks });
+    const page = await core(method, args);
+    if (request !== radioRequest) return;
+    const have = new Set(seed ? [seed.id] : []);
+    const fresh = page.tracks.filter((t) => !t.live && !have.has(t.id) && have.add(t.id));
+    if (!fresh.length) { toast('Radio found no new songs'); return; }
+    const keepPlaying = seed?.id === queue.current?.id && playing;
+    const q = await core('queue.set', { tracks: seed ? [seed, ...fresh] : fresh, start: 0, radio: true });
+    if (request !== radioRequest) return;
     station = page.station;
-    const list = seed ? [seed, ...page.tracks.filter((t) => t.id !== seed.id)] : page.tracks;
-    await setQueue(await core('queue.set', { tracks: list, start: 0, shuffle: false }));
-    playCurrent(); toast(`Radio: ${station ? station.seed.title : title}`);
-  } catch (e) { fail(e); }
+    failedTracks.clear();
+    await setQueue(q);
+    if (!keepPlaying && request === radioRequest) playCurrent();
+    toast(`Radio: ${station?.seed.title || args.title || 'Station'}`);
+  } catch (e) { if (request === radioRequest) fail(e); }
+  finally { if (pendingRadio === request) pendingRadio = null; }
 }
-async function resumeStation(id) {
-  try { const p = await core('station.resume', { id }); station = p.station; await setQueue(await core('queue.set', { tracks: p.tracks, start: 0 })); playCurrent(); } catch (e) { fail(e); }
-}
+const startStation = (kind, id, title, image, seed, tracks) => replaceStation('station.start', { kind, id, title, art: image, tracks }, seed);
+const resumeStation = (id) => replaceStation('station.resume', { id });
 const queueOp = (method, args, msg) => core(method, args).then((q) => { setQueue(q); if (msg) toast(msg); }).catch(fail);
 
 // ---------- library actions ----------
@@ -366,6 +430,7 @@ function renderNow() {
   $('nowSource').textContent = t ? (station ? `Station · ${station.seed.title} · ${station.mix}` : 'YouTube · official player') : '';
   $('bar-title').textContent = t ? t.title : 'BetterYTS Music'; $('bar-artist').textContent = t ? t.artist : '';
   $('bar-art').src = t ? art(t) : 'logo.png';
+  $('song-art').src = $('bar-art').src;
   const fav = t && isFav(t.id);
   $('like').textContent = fav ? '♥ Liked' : '♡ Like'; $('bar-like').textContent = fav ? '♥' : '♡'; $('bar-like').classList.toggle('on', !!fav);
   $('dislike').textContent = t && isDisliked(t.id) ? 'Disliked' : 'Dislike';
@@ -501,11 +566,11 @@ function applyLan(cmd, inMs) {
   const late = Math.max(0, -inMs) / 1000, pos = cmd.position || 0;
   const run = {
     custom: () => { try { const m = JSON.parse(cmd.data); $('nowTitle').textContent = m.title; $('nowArtist').textContent = m.artist; $('bar-title').textContent = m.title; $('bar-artist').textContent = m.artist; } catch (e) { /* bad metadata */ } },
-    load: () => { if (ytReady) yt.cueVideoById({ videoId: cmd.id, startSeconds: pos }); else pendingLoad = [cmd.id, false, pos]; },
-    play: () => { if (ytReady) { yt.seekTo(pos + late, true); yt.playVideo(); } },
-    pause: () => { if (ytReady) { yt.pauseVideo(); yt.seekTo(pos, true); } },
+    load: () => load(cmd.id, false, pos),
+    play: () => { if (ytReady) { yt.seekTo(pos + late, true); yt.playVideo(); } else if (pendingLoad) { pendingLoad[1] = true; pendingLoad[2] = pos + late; } },
+    pause: () => { if (ytReady) { yt.pauseVideo(); yt.seekTo(pos, true); } else if (pendingLoad) { pendingLoad[1] = false; pendingLoad[2] = pos; } },
     seek: () => { if (ytReady) yt.seekTo(pos + (playing ? late : 0), true); },
-    stop: () => { if (ytReady) yt.pauseVideo(); },
+    stop: () => { if (ytReady) yt.pauseVideo(); else if (pendingLoad) pendingLoad[1] = false; },
   }[cmd.type];
   if (!run) return;
   if (cmd.type === 'custom' || cmd.type === 'load' || inMs <= 0) run(); else setTimeout(run, inMs);
@@ -589,7 +654,8 @@ async function render() {
   const seq = ++renderSeq;
   renderNav();
   $('back').disabled = hpos <= 0; $('forward').disabled = hpos >= hist.length - 1;
-  const m = $('main'); m.replaceChildren(); m.scrollTop = 0;
+  const root = $('main');
+  const m = el('div'); root.replaceChildren(m); root.scrollTop = 0;
   try { await views[route.view](m, route.arg, () => seq === renderSeq); } catch (e) { if (seq === renderSeq) m.replaceChildren(errorBox(e, render)); }
 }
 
@@ -1137,7 +1203,7 @@ async function mergePlaylists() {
   const target = await pick('Merge into…'); if (!target) return;
   const source = await pick('…the songs from'); if (!source || source === target) return;
   const del = await confirmBox('Delete the source playlist?', 'After merging, delete the playlist the songs came from?', 'Delete it', 'Keep it');
-  libOp('library.mergePlaylists', { target, source, deleteSource: !!del }, 'Merged');
+  libOp('library.mergePlaylists', { target, source, deleteSource: !!del }, (n) => n == null ? 'Could not merge these playlists. The source was kept.' : 'Merged');
 }
 
 // ---------- first-run onboarding ----------
@@ -1271,12 +1337,26 @@ listen('menu', (e) => {
 });
 
 (async function start() {
+  const updateMode = () => {
+    const video = prefs.playerMode !== 'song';
+    document.body.classList.toggle('song-mode', !video);
+    $('mode-song').setAttribute('aria-pressed', String(!video));
+    $('mode-video').setAttribute('aria-pressed', String(video));
+  };
+  for (const mode of ['song', 'video']) $('mode-' + mode).onclick = () => { prefs.playerMode = mode; savePrefs(); updateMode(); };
+  updateMode();
   applyLayout();
   if (prefs.name) $('avatar').textContent = prefs.name[0].toUpperCase();
   try {
     [library, settings] = await Promise.all([core('library.get'), core('settings.get')]);
     applyTheme();
     queue = await core('queue.get');
+    if (!queue.tracks.length) {
+      try {
+        const saved = JSON.parse(localStorage.getItem('playQueue') || 'null');
+        if (saved?.tracks?.length) queue = await core('queue.restoreSnapshot', saved);
+      } catch (e) { /* an old or corrupt snapshot is optional */ }
+    }
     const st = await core('stations.list'); if (queue.current) station = st.current;
   } catch (e) { fail(e); }
   renderSide(); renderNow(); renderRight();

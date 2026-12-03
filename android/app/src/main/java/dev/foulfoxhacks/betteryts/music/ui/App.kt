@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.max
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.foulfoxhacks.betteryts.music.player.PlayerController
@@ -57,6 +58,7 @@ private val NAV_HEIGHT = 80.dp
 private val MINI_HEIGHT = 66.dp
 private val MINI_VIDEO_WIDTH = (MINI_HEIGHT - 2.dp) * 16f / 9f
 private val PLAYER_TOP_BAR = 56.dp
+internal val PLAYER_MODE_BAR = 48.dp
 private val RAIL_WIDTH = 80.dp
 
 /** The tabs chosen in Settings › Customize (Home always first), with their icons. */
@@ -131,8 +133,18 @@ fun App(vm: AppViewModel, player: PlayerController) {
         val pip = vm.inPip && current != null
 
         // Full player. Its video slot is sized to fit landscape screens too.
-        val fullVideoWidth = min(maxWidth, (maxHeight - top - PLAYER_TOP_BAR) * 0.55f * 16f / 9f)
-        val fullVideoHeight = fullVideoWidth * 9f / 16f
+        val hasModes = current?.isLocal == false
+        val modeHeight = if (hasModes) PLAYER_MODE_BAR else 0.dp
+        val videoTop = top + PLAYER_TOP_BAR + modeHeight
+        // Leave room to scroll the playback controls in short windows.
+        val maxVideoHeight = (maxHeight - videoTop - bottom - 80.dp).coerceAtLeast(0.dp)
+        val compactVideo = hasModes && vm.songView
+        val fullVideoWidth = min(maxWidth, if (compactVideo) 200.dp else max(200.dp, maxVideoHeight * 0.55f * 16f / 9f))
+        val fullVideoHeight = min(maxVideoHeight, max(200.dp, fullVideoWidth * 9f / 16f))
+        val artSize = if (compactVideo) min(fullVideoHeight, (maxWidth - fullVideoWidth - 24.dp).coerceIn(0.dp, 160.dp)) else 0.dp
+        val showSongArt = expanded && !pip && artSize >= 64.dp
+        val artOffset = if (showSongArt) artSize + 8.dp else 0.dp
+        val videoLeft = (maxWidth - fullVideoWidth + artOffset) / 2
 
         // In picture-in-picture the video fills the window and everything else stays out of it.
         if (!pip) {
@@ -166,8 +178,8 @@ fun App(vm: AppViewModel, player: PlayerController) {
         if (current != null) {
             val miniY = maxHeight - bottom - navHeight - MINI_HEIGHT + 2.dp
             val spec: androidx.compose.animation.core.AnimationSpec<Dp> = if (look.reducedMotion) androidx.compose.animation.core.snap() else androidx.compose.animation.core.spring()
-            val x by animateDpAsState(if (pip) 0.dp else if (expanded) (maxWidth - fullVideoWidth) / 2 else railWidth, spec, label = "videoX")
-            val y by animateDpAsState(if (pip) 0.dp else if (expanded) top + PLAYER_TOP_BAR else miniY, spec, label = "videoY")
+            val x by animateDpAsState(if (pip) 0.dp else if (expanded) videoLeft else railWidth, spec, label = "videoX")
+            val y by animateDpAsState(if (pip) 0.dp else if (expanded) videoTop else miniY, spec, label = "videoY")
             val w by animateDpAsState(if (pip) maxWidth else if (expanded) fullVideoWidth else MINI_VIDEO_WIDTH, spec, label = "videoW")
             val h by animateDpAsState(if (pip) maxHeight else if (expanded) fullVideoHeight else MINI_HEIGHT - 2.dp, spec, label = "videoH")
             AndroidView(
@@ -177,10 +189,11 @@ fun App(vm: AppViewModel, player: PlayerController) {
                 },
                 modifier = Modifier.offset(x, y).size(w, h),
             )
-            // Device files have no video, and Song mode hides it: the cover art shows in its place
-            // while the video keeps playing underneath (so playback, background play and PiP are unchanged).
-            // PiP always shows the video: the Song/Video switch isn't reachable there.
-            if (current.isLocal || (!pip && !vm.videoMode)) {
+            if (showSongArt) {
+                RemoteImage(current.largeArt, Modifier.offset(videoLeft - artOffset, videoTop + (fullVideoHeight - artSize) / 2).size(artSize))
+            }
+            // Device files have no video: show their cover art in the video's place.
+            if (current.isLocal) {
                 Box(Modifier.offset(x, y).size(w, h).background(Brand.Ink), contentAlignment = Alignment.Center) {
                     RemoteImage(current.largeArt, Modifier.fillMaxHeight().aspectRatio(1f))
                 }
