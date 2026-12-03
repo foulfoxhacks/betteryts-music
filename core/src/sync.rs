@@ -8,7 +8,8 @@
 //! Conflicts are resolved per item rather than per library: a ledger records, for every liked
 //! song, subscription, dislike, playlist, smart playlist and the settings, when it last changed
 //! and a hash of what it was. The newest change wins, so liking a song on the phone and renaming a
-//! playlist on the website both survive. The play queue and play statistics are not synced.
+//! playlist on the website both survive. Concurrent edits to a playlist with a known baseline
+//! preserve the losing contents in a separate playlist. The queue and play statistics do not sync.
 //!
 //! Deviation from the spec: `docs/sync.md` unions recent-play history across devices, but this
 //! implementation leaves it out entirely — it is neither merged nor uploaded, so each device keeps
@@ -222,6 +223,11 @@ fn settings_text(st: &Value) -> String {
 	format!("{}|{}|{}", hidden("hiddenChannels"), hidden("hiddenWords"), skip.join(","))
 }
 
+fn playlist_hash(p: &Value) -> String {
+	let ids: Vec<String> = arr(p, "items").iter().map(id_of).collect();
+	fnv(&format!("{}\n{}", name_of(p), ids.join(",")))
+}
+
 /// Everything that syncs, with its hash: `f:` liked, `c:` subscriptions, `d:` disliked,
 /// `p:` playlists, `s:` smart playlists, `settings`.
 pub fn items(backup: &Value) -> Items {
@@ -238,8 +244,7 @@ pub fn items(backup: &Value) -> Items {
 	for p in arr(lib, "playlists") {
 		let id = id_of(p);
 		if !id.is_empty() {
-			let ids: Vec<String> = arr(p, "items").iter().map(id_of).collect();
-			m.insert(format!("p:{id}"), (fnv(&format!("{}\n{}", name_of(p), ids.join(","))), p.clone()));
+			m.insert(format!("p:{id}"), (playlist_hash(p), p.clone()));
 		}
 	}
 	if let Some(music) = backup.get("music") {
@@ -386,6 +391,50 @@ pub fn compose(ledger: &Ledger, local: &Value, remote: &Value) -> Value {
 // State
 // ---------------------------------------------------------------------------------------------
 
+// Store the losing playlist as a standard v1 playlist. The hash-derived ID also deduplicates
+// replays of a write acknowledged by the server but not saved locally. Keep in step with web/sync.js.
+fn preserve_playlist_conflicts(state: &SyncState, sources: (&Items, &Value, &Ledger), merged: &mut Ledger, result: &mut Value, now: u64) -> Result<(), String> {
+	let (mine, remote_backup, remote_ledger) = sources;
+	let remote = items(remote_backup);
+	let playlists = result["library"]["playlists"].as_array_mut().expect("compose always populates playlists");
+	for (key, (_, remote_hash)) in remote_ledger.iter().filter(|(k, _)| k.starts_with("p:")) {
+		let Some(baseline) = state.snapshot.get(key).map(Some).or_else(|| state.ledger.get(key).map(|(_, h)| h.as_ref())) else { continue };
+		let local_hash = mine.get(key).map(|(h, _)| h);
+		let remote_hash = remote_hash.as_ref();
+		if local_hash == baseline || remote_hash == baseline || local_hash == remote_hash { continue; }
+		let winner = merged.get(key).and_then(|(_, h)| h.as_ref());
+		let (losing_hash, item, winning) = if winner == local_hash {
+			(remote_hash, remote.get(key), mine.get(key))
+		} else {
+			(local_hash, mine.get(key), remote.get(key))
+		};
+		let Some(losing_hash) = losing_hash else { continue }; // A deletion carries no contents.
+		let Some((_, playlist)) = item.filter(|(h, _)| h == losing_hash) else {
+			return Err("A conflicting playlist couldn't be read. Back up the libraries on both devices before retrying Sync.".into());
+		};
+		let seed = json!(["playlist-conflict", key, losing_hash, winner]).to_string();
+		let id = hex(&sha256(&seed)[..8]);
+		let name: String = name_of(playlist).chars().take(32).collect();
+		let copy = json!({ "id": id, "name": format!("Conflict copy: {name}"), "items": arr(playlist, "items"), "createdAt": now });
+		let copy_key = format!("p:{id}");
+		let hash = playlist_hash(&copy);
+		let existing = playlists.iter().find(|p| id_of(p) == id);
+		let kept = merged.get(&copy_key).and_then(|(_, h)| h.as_ref()) == Some(&hash)
+			&& existing.is_some_and(|p| playlist_hash(p) == hash);
+		if playlists.len() + usize::from(!kept) > crate::library::MAX_PLAYLISTS || arr(playlist, "items").len() > 500
+			|| winning.is_some_and(|(_, p)| arr(p, "items").len() > 500) {
+			return Err("Sync paused: there is no room to keep both playlist versions. Back up both libraries and free playlist space before retrying.".into());
+		}
+		if kept { continue; }
+		if merged.contains_key(&copy_key) || existing.is_some() {
+			return Err("Sync paused: a playlist conflict copy has already been changed or deleted. Back up both libraries before resolving the conflict.".into());
+		}
+		merged.insert(copy_key, (now, Some(hash)));
+		playlists.push(copy);
+	}
+	Ok(())
+}
+
 /// What this device remembers between syncs. The code is the vault's only key; it is kept with
 /// the rest of the app's private data (`sync.json`), never uploaded.
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -510,7 +559,7 @@ pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -
 	let url = format!("{}/api/sync/{}", api.base().trim_end_matches('/'), vault_id(&key));
 	let auth = auth_of(&key);
 	let mine = items(local);
-	let mut ledger = std::mem::take(&mut state.ledger);
+	let mut ledger = state.ledger.clone();
 	update_ledger(&mut ledger, &state.snapshot, &mine, now_ms);
 
 	for _ in 0..3 {
@@ -525,7 +574,7 @@ pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -
 				}
 				let plain = decrypt(&key, iv, ciphertext)?;
 				let payload: Value = serde_json::from_str(&plain).map_err(|_| "The synced library couldn't be read; try again from the other device".to_string())?;
-				if payload.get("format").and_then(Value::as_str) != Some(FORMAT) {
+				if payload.get("format").and_then(Value::as_str) != Some(FORMAT) || payload.get("version").and_then(Value::as_u64) != Some(1) {
 					return Err("The synced library is from a newer version of BetterYTS; update the app".into());
 				}
 				let ledger: Ledger = match payload.get("ledger") {
@@ -540,7 +589,8 @@ pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -
 
 		let mut merged = merge_ledgers(&ledger, &remote_ledger);
 		prune(&mut merged, now_ms);
-		let result = compose(&merged, local, &remote_backup);
+		let mut result = compose(&merged, local, &remote_backup);
+		preserve_playlist_conflicts(state, (&mine, &remote_backup, &remote_ledger), &mut merged, &mut result, now_ms)?;
 		let merged_items = items(&result);
 		let signature = |m: &Items| -> Vec<String> { m.iter().map(|(k, (h, _))| format!("{k}={h}")).collect() };
 		let changed = signature(&merged_items) != signature(&mine);
@@ -561,11 +611,7 @@ pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -
 			let (status, body) = request(api, "PUT", &url, &auth, Some(&json!({ "iv": iv, "data": data, "baseVersion": remote_version })))?;
 			match status {
 				200 => version = body.pointer("/data/version").and_then(Value::as_u64).unwrap_or(remote_version + 1),
-				409 => {
-					// Another device wrote first: merge its version and try again.
-					ledger = merged.clone();
-					continue;
-				}
+				409 => continue, // Recompute from the latest vault and the original local edits.
 				_ => return Err(failure(status, &body, "Couldn't save to the sync vault")),
 			}
 		}
@@ -843,6 +889,22 @@ mod tests {
 	}
 
 	#[test]
+	fn newer_schema_keeps_the_remote_vault_and_local_baseline() {
+		let key = new_key();
+		let (iv, data) = encrypt(&key, &json!({ "format": FORMAT, "version": 2 }).to_string()).unwrap();
+		let vault = Arc::new(Mutex::new(Vault { version: 8, iv, data, conflicts: 0 }));
+		let api = Api::new(&serve(vault.clone()));
+		let mut state = SyncState::default();
+		state.set_code(&code_of(&key)).unwrap();
+		state.ledger.insert("f:gone".into(), (100, None));
+		let before = state.clone();
+		let result = sync_once(&api, &mut state, &backup(vec![t("a")], vec![]), 1000);
+		assert!(matches!(result, Err(ref why) if why.contains("newer version")));
+		assert_eq!(vault.lock().unwrap().version, 8);
+		assert_eq!(state, before);
+	}
+
+	#[test]
 	fn two_devices_converge_removals_included() {
 		let vault = Arc::new(Mutex::new(Vault { version: 0, iv: String::new(), data: String::new(), conflicts: 0 }));
 		let base = serve(vault.clone());
@@ -903,6 +965,40 @@ mod tests {
 		let out = sync_once(&api, &mut b, &both, 3000).unwrap();
 		assert_eq!(out.merged["library"]["favorites"].as_array().unwrap().len(), 2);
 		assert_eq!(out.version, vault.lock().unwrap().version, "the retry landed on the newest version");
+	}
+
+	#[test]
+	fn concurrent_playlist_edits_keep_a_portable_copy_and_replay_safely() {
+		let vault = Arc::new(Mutex::new(Vault { version: 0, iv: String::new(), data: String::new(), conflicts: 0 }));
+		let api = Api::new(&serve(vault.clone()));
+		let code = code_of(&new_key());
+		let mut a = SyncState::default();
+		let mut b = SyncState::default();
+		a.set_code(&code).unwrap();
+		b.set_code(&code).unwrap();
+		let mix = |name: &str, id: &str| backup(vec![], vec![json!({ "id": "p1", "name": name, "items": [t(id)] })]);
+		let seed = mix("Mix", "aaaaaaaaaaa");
+		sync_once(&api, &mut a, &seed, 1000).unwrap();
+		sync_once(&api, &mut b, &seed, 1500).unwrap();
+		let mut replay = b.clone();
+		let other_edit = mix("Trip", "ccccccccccc");
+		sync_once(&api, &mut a, &other_edit, 3000).unwrap();
+		let local = mix("Mix", "bbbbbbbbbbb");
+		vault.lock().unwrap().conflicts = 1;
+		let out = sync_once(&api, &mut b, &local, 2000).unwrap();
+		let mut store = Store::in_memory();
+		apply(&out.merged, &mut store, &mut Settings::default()).unwrap();
+		let lists = &store.lib.playlists;
+		assert_eq!(lists.len(), 2);
+		let original = lists.iter().find(|p| backup::playlist_id(p) == "p1").unwrap();
+		assert_eq!((original.name.as_str(), original.tracks[0].id.as_str()), ("Trip", "ccccccccccc"));
+		let copy = lists.iter().find(|p| backup::playlist_id(p) == "679da39f262597d5").unwrap();
+		assert_eq!((copy.name.as_str(), copy.tracks[0].id.as_str()), ("Conflict copy: Mix", "bbbbbbbbbbb"));
+		let again = sync_once(&api, &mut replay, &local, 2200).unwrap();
+		assert!(!again.uploaded);
+		assert_eq!(again.merged["library"]["playlists"].as_array().unwrap().len(), 2);
+		let peer = sync_once(&api, &mut a, &other_edit, 4000).unwrap();
+		assert_eq!(peer.merged["library"]["playlists"].as_array().unwrap().len(), 2);
 	}
 
 	#[test]
