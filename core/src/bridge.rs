@@ -169,6 +169,18 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		// ---- browse ----
 		"search" => {
 			let mut page = api().search(&arg::<String>(a, "query")?, Filter::parse(opt_str(a, "filter").unwrap_or("all")), opt_str(a, "page"))?;
+			// DeArrow (opt-in): better titles from the community, run through the same title clean-up.
+			if with_state(|s| Ok(s.settings.settings.enabled("dearrow")))? {
+				let ids: Vec<String> = page.items.iter().filter_map(|i| if let crate::model::Item::Track(t) = i { Some(t.id.clone()) } else { None }).collect();
+				let titles = plugins::dearrow_titles(&api(), &ids);
+				for i in page.items.iter_mut() {
+					if let crate::model::Item::Track(t) = i {
+						if let Some(title) = titles.get(&t.id) {
+							t.title = crate::music::split_title(title, &t.artist).0;
+						}
+					}
+				}
+			}
 			with_state(|s| {
 				let st = &s.settings.settings;
 				page.items.retain(|i| match i {
@@ -760,30 +772,50 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			Ok(json!({ "removed": had }))
 		}),
 		"sync.now" => {
-			let (api, mut state, local) = with_state(|s| {
+			let (api, mut state, local, library_before, settings_before) = with_state(|s| {
 				let local = crate::backup::export(&s.store.lib, &s.settings.settings, env!("CARGO_PKG_VERSION"), Store::now());
-				Ok((s.api.clone(), s.sync.state.clone(), local))
+				Ok((s.api.clone(), s.sync.state.clone(), local, s.store.lib.clone(), s.settings.settings.clone()))
 			})?;
+			let state_before = state.clone();
 			if state.code.is_none() {
 				return Err(CoreError::invalid("Sync isn't set up on this device".to_string()));
 			}
 			// The round trip happens without the lock, so a slow network never freezes playback.
-			let out = crate::sync::sync_once(&api, &mut state, &local, Store::now()).map_err(CoreError::from)?;
+			let out = match crate::sync::sync_once(&api, &mut state, &local, Store::now()) {
+				Ok(out) => out,
+				Err(message) => {
+					let _ = with_state(|s| {
+						if s.sync.state == state_before {
+							s.sync.state.last_error = Some(message.clone());
+							s.sync.save()?;
+						}
+						Ok(())
+					});
+					return Err(CoreError::from(message));
+				}
+			};
 			with_state(|s| {
-				s.sync.state = state;
-				s.sync.save()?;
+				if s.sync.state != state_before || s.store.lib != library_before || s.settings.settings != settings_before {
+					return Err(CoreError::from("The library or sync settings changed during sync. Try again."));
+				}
 				if out.changed {
 					crate::sync::apply(&out.merged, &mut s.store, &mut s.settings.settings)?;
 					s.store.save()?;
 					s.settings.save()?;
 				}
-				Ok(json!({ "changed": out.changed, "version": out.version, "sync": s.sync.state.view(), "library": library_view(&s.store.lib)? }))
+				s.sync.state = state;
+				s.sync.save()?;
+				Ok(json!({ "changed": out.changed, "version": out.version, "uploaded": out.uploaded, "lastSync": s.sync.state.last_sync, "sync": s.sync.state.view(), "library": library_view(&s.store.lib)? }))
 			})
 		}
 		"sync.erase" => {
 			let (api, mut state) = with_state(|s| Ok((s.api.clone(), s.sync.state.clone())))?;
+			let state_before = state.clone();
 			crate::sync::erase(&api, &mut state).map_err(CoreError::from)?;
 			with_state(|s| {
+				if s.sync.state != state_before {
+					return Err(CoreError::from("Sync settings changed while erasing the vault."));
+				}
 				s.sync.state = state;
 				s.sync.save()?;
 				Ok(s.sync.state.view())
@@ -826,6 +858,25 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"plugin.protv" => {
 			let name: String = arg::<Option<String>>(a, "name")?.unwrap_or_default();
 			Ok(Value::String(plugins::protv_playlist(&name, &arg::<Vec<Track>>(a, "tracks")?)))
+		}
+
+		// ---- Encrypted library sync (sync.rs): app ↔ desktop ↔ website ----
+		"sync.status" => with_state(|s| Ok(json!({
+			"enabled": s.sync.state.code.is_some(), "lastSync": s.sync.state.last_sync,
+			"version": s.sync.state.version, "items": s.sync.state.snapshot.len()
+		}))),
+		"sync.code" => with_state(|s| Ok(json!(s.sync.state.code))),
+		"sync.create" | "sync.join" => {
+			let state = if method == "sync.create" { handle("sync.newCode", &Value::Null)? } else { handle("sync.setCode", a)? };
+			let out = handle("sync.now", &Value::Null)?;
+			Ok(json!({ "code": state["code"], "result": out }))
+		}
+		"sync.leave" => {
+			if arg::<Option<bool>>(a, "erase")?.unwrap_or(false) {
+				handle("sync.erase", &Value::Null)?;
+			}
+			handle("sync.off", &Value::Null)?;
+			Ok(Value::Null)
 		}
 
 		// ---- BTLink: encrypted local-network sync (link/) ----

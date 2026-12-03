@@ -115,6 +115,9 @@ class PlayerController(context: Context) {
 
     fun listCaptions() = js("captionTracks()")
 
+    /** Captions on by default in [lang] (two-letter code), or off with null. */
+    fun captionsByDefault(lang: String?) = js("captionsDefault(${if (lang == null) "null" else JSONObject.quote(lang)})")
+
     fun chooseCaptions(code: String?) {
         captionLanguage = code
         js("captions(${if (code == null) "null" else JSONObject.quote(code)})")

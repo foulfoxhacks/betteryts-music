@@ -188,6 +188,33 @@ object Core {
     suspend fun stationStop() = Stations.from(obj("station.stop"))
     suspend fun stations() = Stations.from(obj("stations.list"))
 
+    // ---- Encrypted library sync with the website and other devices (core/src/sync.rs) ----
+
+    data class SyncStatus(val enabled: Boolean, val lastSync: Long, val lastError: String?)
+
+    suspend fun syncStatus(): SyncStatus {
+        val o = obj("sync.status")
+        return SyncStatus(o.optBoolean("enabled"), o.optLong("lastSync"), o.str("lastError"))
+    }
+
+    suspend fun syncCode(): String? = request("sync.code") as? String
+
+    /** Turns sync on with a new code (null) or joins with an existing one; returns (code, library after the first sync). */
+    suspend fun syncStart(code: String?): Pair<String, Library?> {
+        val o = obj(if (code == null) "sync.create" else "sync.join", args("code" to code))
+        return (o.str("code") ?: "") to o.optJSONObject("result")?.optJSONObject("library")?.let(Library::from)
+    }
+
+    /** One sync round; returns the library afterwards and whether anything changed here. */
+    suspend fun syncNow(): Pair<Library?, Boolean> {
+        val o = obj("sync.now")
+        return o.optJSONObject("library")?.let(Library::from) to o.optBoolean("changed")
+    }
+
+    suspend fun syncLeave(erase: Boolean) {
+        request("sync.leave", args("erase" to erase))
+    }
+
     // ---- BTLink: encrypted local-network sync (core/src/link) ----
 
     /** Starts hosting; returns (invite, this device's fingerprint). */
@@ -383,40 +410,6 @@ object Core {
         val o = obj("backup.import", args("text" to text, "mode" to if (replace) "replace" else "merge"))
         return (o.optJSONObject("summary") ?: JSONObject()) to settingsFrom(o.optJSONObject("settings") ?: JSONObject())
     }
-
-    // ---- BetterYTS Sync: end-to-end encrypted library sync (core/src/sync.rs) ----
-
-    /** This device's sync state. [code] is the only key, kept in the app's private storage. */
-    data class SyncInfo(val enabled: Boolean, val code: String?, val lastSync: Long?, val items: Int, val version: Long)
-
-    private fun syncInfo(o: JSONObject) = SyncInfo(
-        enabled = o.optBoolean("enabled"),
-        code = o.str("code"),
-        lastSync = if (o.has("lastSync") && !o.isNull("lastSync")) o.optLong("lastSync") else null,
-        items = o.optInt("items"),
-        version = o.optLong("version"),
-    )
-
-    suspend fun syncGet() = syncInfo(obj("sync.get"))
-
-    /** Starts a brand-new vault: this library is uploaded on the next sync. */
-    suspend fun syncNewCode() = syncInfo(obj("sync.newCode"))
-
-    /** Joins an existing vault with the code another device shows. */
-    suspend fun syncSetCode(code: String) = syncInfo(obj("sync.setCode", args("code" to code.trim())))
-
-    /** One sync round: merges both sides and applies what changed here. */
-    suspend fun syncNow(): Triple<Boolean, Library?, SyncInfo> {
-        val o = obj("sync.now")
-        return Triple(o.optBoolean("changed"), o.optJSONObject("library")?.let(Library::from), syncInfo(o.optJSONObject("sync") ?: JSONObject()))
-    }
-
-    suspend fun syncOff() {
-        request("sync.off")
-    }
-
-    /** Deletes the encrypted copy on BetterYTS; every device keeps its own library. */
-    suspend fun syncErase() = syncInfo(obj("sync.erase"))
 
     data class WorldCode(val code: String, val service: String, val capabilities: List<String>, val expiresIn: Long?)
 

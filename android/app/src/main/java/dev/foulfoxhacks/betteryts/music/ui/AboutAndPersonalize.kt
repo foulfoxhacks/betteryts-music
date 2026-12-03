@@ -182,3 +182,57 @@ fun PlaybackExtras(vm: AppViewModel) {
         }
     }
 }
+
+/** Settings › Sync: end-to-end encrypted library sync with the website and other devices. */
+@Composable
+fun SyncCard(vm: AppViewModel) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var code by remember { mutableStateOf("") }
+    var leaving by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshSync() }
+    val s = vm.syncStatus
+    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Keep liked songs, playlists, followed artists, dislikes, history, hidden lists and smart playlists the same here, on the website (yts.foulfoxhacks.dev) and on your other devices. End-to-end encrypted: the server only stores what it can't read.", color = Brand.Muted, fontSize = 13.sp)
+        if (!s.enabled) {
+            BrandButton(if (vm.syncBusy) "Turning on…" else "Turn on sync", { vm.startSync(null) }, primary = true, enabled = !vm.syncBusy)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                androidx.compose.material3.OutlinedTextField(
+                    code, { code = it.take(80) }, Modifier.weight(1f), singleLine = true,
+                    placeholder = { Text("BTS1-… code from another device", color = Brand.Muted) },
+                    colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(focusedBorderColor = Brand.Gold, unfocusedBorderColor = Brand.Line, cursorColor = Brand.Gold, focusedTextColor = Brand.Paper, unfocusedTextColor = Brand.Paper),
+                )
+                BrandButton("Join", { vm.startSync(code) }, enabled = !vm.syncBusy && code.trim().length >= 52)
+            }
+        } else {
+            val ago = if (s.lastSync == 0L) "not yet" else java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(s.lastSync))
+            Text("On · last synced $ago", color = Brand.Paper, fontWeight = FontWeight.Bold)
+            s.lastError?.let { Text(it, color = Brand.Ember, fontSize = 13.sp) }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { BrandButton(if (vm.syncBusy) "Syncing…" else "Sync now", { vm.syncNow() }, primary = true, enabled = !vm.syncBusy, icon = AppIcons.Refresh) }
+                item { BrandButton("Show code", { vm.showSyncCode() }) }
+                item { BrandButton("Turn off", { leaving = true }) }
+            }
+        }
+        vm.syncCodeShown?.let { c ->
+            Column(Modifier.fillMaxWidth().card().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Your sync code", color = Brand.Paper, fontWeight = FontWeight.Bold)
+                Text(c, color = Brand.Gold, fontSize = 13.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                Text("Enter it on the website (Settings › Sync) or in BetterYTS Music on another device. Anyone with it can read your synced library, so keep it private.", color = Brand.Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BrandButton("Copy", { copyText(context, "BetterYTS sync code", c); vm.message = "Sync code copied" }, icon = AppIcons.Copy)
+                    BrandButton("Hide", { vm.syncCodeShown = null })
+                }
+            }
+        }
+    }
+    if (leaving) {
+        AlertDialog(
+            onDismissRequest = { leaving = false },
+            containerColor = Brand.Raised,
+            title = { Text("Turn off sync?", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
+            text = { Text("Your library stays on this phone. You can also delete the encrypted copy on the server (your other devices keep their own libraries).", color = Brand.Paper) },
+            confirmButton = { TextButton(onClick = { leaving = false; vm.leaveSync(erase = true) }) { Text("Turn off and delete", style = ButtonTextStyle, color = Brand.Ember) } },
+            dismissButton = { TextButton(onClick = { leaving = false; vm.leaveSync(erase = false) }) { Text("Just this phone", style = ButtonTextStyle, color = Brand.Gold) } },
+        )
+    }
+}

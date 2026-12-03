@@ -6,6 +6,8 @@
 //! backup are matched by their backup ID and replaced on a repeat import. Everything in the
 //! file is checked like any other untrusted input.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
 use crate::library::{HistoryEntry, Library, Store};
@@ -83,6 +85,13 @@ pub fn export(lib: &Library, settings: &Settings, app_version: &str, now_ms: u64
 	export_with_queue(lib, settings, app_version, now_ms, &[])
 }
 
+/// A playlist's ID in backups and sync: the ID it came with (so re-imports and other devices match
+/// it), or this device's own ID made backup-safe.
+pub fn sync_id(p: &crate::library::UserPlaylist) -> String {
+	let raw = p.source.as_deref().and_then(|s| s.strip_prefix("backup:")).unwrap_or(&p.id);
+	raw.chars().filter(char::is_ascii_alphanumeric).take(16).collect::<String>().to_lowercase()
+}
+
 /// The website's SponsorBlock setting is a map of category → skip; the app keeps a list.
 fn skip_map(settings: &Settings) -> Value {
 	let chosen = crate::plugins::clean_categories(&settings.sponsor_categories);
@@ -111,19 +120,19 @@ pub fn export_with_queue(lib: &Library, settings: &Settings, app_version: &str, 
 		},
 		"library": {
 			"favorites": lib.favorites.iter().map(video).collect::<Vec<_>>(),
-			// The website keeps dislikes in its backups too (they shape smart playlists).
-			"disliked": lib.disliked.iter().map(video).collect::<Vec<_>>(),
 			"history": lib.history.iter().map(|h| {
 				let mut v = video(&h.track);
 				v["at"] = json!(h.played_at);
 				v
 			}).collect::<Vec<_>>(),
 			"playlists": lib.playlists.iter().map(|p| json!({
-				"id": p.id.chars().filter(char::is_ascii_alphanumeric).take(16).collect::<String>().to_lowercase(),
+				"id": sync_id(p),
 				"name": p.name,
 				"items": p.tracks.iter().map(video).collect::<Vec<_>>(),
 				"createdAt": p.created_at,
 			})).collect::<Vec<_>>(),
+			// Songs you disliked (the website reads these too).
+			"disliked": lib.disliked.iter().filter(|t| is_video_id(&t.id)).map(video).collect::<Vec<_>>(),
 			"queue": queue.iter().filter(|t| is_video_id(&t.id)).take(300).map(video).collect::<Vec<_>>(),
 			"subscriptions": lib.followed.iter().filter(|a| is_channel_id(&a.id)).map(|a| json!({
 				"id": a.id, "title": a.name, "handle": a.handle, "avatar": a.thumbnail,
@@ -141,8 +150,6 @@ pub fn export_with_queue(lib: &Library, settings: &Settings, app_version: &str, 
 #[serde(rename_all = "camelCase")]
 pub struct BackupSummary {
 	pub favorites_added: usize,
-	#[serde(default)]
-	pub dislikes_added: usize,
 	pub playlists_added: usize,
 	pub playlists_updated: usize,
 	pub artists_added: usize,
@@ -183,12 +190,17 @@ pub enum Mode {
 	Merge,
 	/// Liked songs, playlists, followed artists and history are replaced by the file's.
 	Replace,
+	/// Apply a merged sync: like Replace, but playlists are updated in place (their local IDs and
+	/// pins survive), and dislikes, smart playlists and hidden lists are replaced too.
+	Sync,
 }
 
 impl Mode {
 	pub fn parse(s: Option<&str>) -> Mode {
 		if s == Some("replace") {
 			Mode::Replace
+		} else if s == Some("sync") {
+			Mode::Sync
 		} else {
 			Mode::Merge
 		}
@@ -253,9 +265,6 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 	let raw_favorites = list(lib, "favorites");
 	let liked: Vec<Track> = raw_favorites.iter().filter_map(track).collect();
 	sum.invalid += raw_favorites.len() - liked.len();
-	let raw_disliked = list(lib, "disliked");
-	let disliked: Vec<Track> = raw_disliked.iter().filter_map(track).collect();
-	sum.invalid += raw_disliked.len() - disliked.len();
 	let raw_subs = list(lib, "subscriptions");
 	let followed: Vec<Artist> = raw_subs
 		.iter()
@@ -292,13 +301,22 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 	sum.playlists_skipped += raw_playlists.len().saturating_sub(100);
 
 	// Everything is parsed and checked; only now is the library touched.
+	if mode == Mode::Sync {
+		let incoming: HashSet<String> = playlists.iter().map(|(id, _, _)| id.clone()).collect();
+		let gone: Vec<String> = store.lib.playlists.iter().filter(|p| !incoming.contains(&sync_id(p))).map(|p| p.id.clone()).collect();
+		for id in gone {
+			store.lib.delete_playlist(&id);
+		}
+		store.lib.favorites.clear();
+		store.lib.followed.clear();
+		store.lib.disliked = list(lib, "disliked").iter().filter_map(track).collect();
+	}
 	if mode == Mode::Replace {
 		let keep_pins: Vec<String> = store.lib.pinned.iter().filter(|k| k.starts_with("smart:") || k.starts_with("station:")).cloned().collect();
 		store.lib.favorites.clear();
 		store.lib.playlists.clear();
 		store.lib.followed.clear();
 		store.lib.history.clear();
-		store.lib.disliked.clear();
 		store.lib.pinned = keep_pins;
 	}
 
@@ -310,7 +328,8 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 	sum.duplicates = (n_liked - yt.favorites_added) + (n_followed - yt.artists_added);
 	for (id, name, tracks) in playlists {
 		let source = format!("backup:{id}");
-		if let Some(p) = store.lib.playlists.iter_mut().find(|p| p.source.as_deref() == Some(source.as_str())) {
+		let matches = |p: &crate::library::UserPlaylist| p.source.as_deref() == Some(source.as_str()) || (mode == Mode::Sync && sync_id(p) == id);
+		if let Some(p) = store.lib.playlists.iter_mut().find(|p| matches(p)) {
 			p.name = name;
 			p.tracks = tracks;
 			sum.playlists_updated += 1;
@@ -321,32 +340,26 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 			sum.playlists_added += 1;
 		}
 	}
-	// Dislikes are exclusive with likes, like the app's own dislike button.
-	for d in disliked {
-		if store.lib.is_disliked(&d.id) {
-			continue;
-		}
-		store.lib.favorites.retain(|f| f.id != d.id);
-		store.lib.disliked.insert(0, d);
-		store.lib.disliked.truncate(crate::library::MAX_FAVORITES);
-		sum.dislikes_added += 1;
-	}
-	for h in list(lib, "history").iter().take(300) {
-		if let Some(t) = track(h) {
-			if !store.lib.history.iter().any(|e| e.track.id == t.id) {
-				let at = h.get("at").and_then(Value::as_u64).unwrap_or(0);
-				store.lib.history.push(HistoryEntry { track: t, played_at: at });
-				sum.history_added += 1;
+	if mode != Mode::Sync {
+		for h in list(lib, "history").iter().take(300) {
+			if let Some(t) = track(h) {
+				if !store.lib.history.iter().any(|e| e.track.id == t.id) {
+					let at = h.get("at").and_then(Value::as_u64).unwrap_or(0);
+					store.lib.history.push(HistoryEntry { track: t, played_at: at });
+					sum.history_added += 1;
+				}
 			}
 		}
+		store.lib.history.sort_by(|a, b| b.played_at.cmp(&a.played_at));
+		store.lib.history.truncate(300);
 	}
-	store.lib.history.sort_by(|a, b| b.played_at.cmp(&a.played_at));
-	store.lib.history.truncate(300);
 
 	if let Some(s) = v.get("settings").filter(|s| s.is_object()) {
 		let split = |key: &str| -> Vec<String> { s.get(key).and_then(Value::as_str).unwrap_or("").split([',', '\n']).map(String::from).collect() };
-		let channels: Vec<String> = settings.hidden_channels.iter().cloned().chain(split("hiddenChannels")).collect();
-		let words: Vec<String> = settings.hidden_words.iter().cloned().chain(split("hiddenWords")).collect();
+		// A sync carries the whole list (removals included); a backup import adds to it.
+		let keep = mode != Mode::Sync;
+		let channels: Vec<String> = settings.hidden_channels.iter().filter(|_| keep).cloned().chain(split("hiddenChannels")).collect();
+		let words: Vec<String> = settings.hidden_words.iter().filter(|_| keep).cloned().chain(split("hiddenWords")).collect();
 		settings.set_hidden(&channels, &words);
 		// SponsorBlock: the website's { category: skip } map, for categories the app knows.
 		if let Some(skip) = s.get("skip").and_then(Value::as_object) {
@@ -361,6 +374,20 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 			sum.plugins_installed += 1;
 		} else {
 			sum.invalid += 1;
+		}
+	}
+	if mode == Mode::Sync {
+		let names: HashSet<String> = list(v.get("music").unwrap_or(&empty), "smart").iter().filter_map(|r| r.get("name").and_then(Value::as_str)).map(|n| clip(n, 80).to_lowercase()).collect();
+		let gone: Vec<String> = store.lib.smart.iter().filter(|s| !names.contains(&s.name.to_lowercase())).map(|s| s.id.clone()).collect();
+		for id in gone {
+			store.lib.delete_smart(&id);
+		}
+		// Rules that changed elsewhere: replace in place (same ID, so pins survive).
+		for r in list(v.get("music").unwrap_or(&empty), "smart") {
+			let name = clip(r.get("name").and_then(Value::as_str).unwrap_or(""), 80);
+			if let (Some(mine), Some(rule)) = (store.lib.smart.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)), r.get("rule").cloned().and_then(|x| serde_json::from_value::<crate::smart::Rule>(x).ok())) {
+				mine.rule = rule.clamped();
+			}
 		}
 	}
 	// App-only extras: smart playlists (rules), matched by name so a repeat import adds nothing.
@@ -467,11 +494,40 @@ mod tests {
 		assert_eq!(v["settings"]["skip"]["sponsor"], true);
 		assert_eq!(v["settings"]["skip"]["music_offtopic"], false);
 		assert_eq!(v["library"]["queue"].as_array().unwrap().len(), 1, "phone songs aren't exported");
-		// The website's map now that the app knows every category it offers.
-		let site = json!({ "format": "betteryts-backup", "version": 1, "settings": { "skip": { "selfpromo": true, "hook": true, "exclusive_access": true, "sponsor": false } }, "library": {} });
+		// The website's map; categories the app doesn't know are ignored.
+		let site = json!({ "format": "betteryts-backup", "version": 1, "settings": { "skip": { "selfpromo": true, "hook": true, "sponsor": false, "made_up": true } }, "library": {} });
 		let mut st = Settings::default();
 		import(&site.to_string(), &mut Store::in_memory(), &mut st).unwrap();
-		assert_eq!(st.sponsor_categories, ["exclusive_access", "hook", "selfpromo"]);
+		assert_eq!(st.sponsor_categories, ["hook", "selfpromo"]);
+	}
+
+	#[test]
+	fn sync_mode_updates_in_place_and_removes() {
+		let mut s = Store::in_memory();
+		let keep = s.lib.create_playlist("Keep", vec![t("dQw4w9WgXcQ")]).unwrap();
+		let drop = s.lib.create_playlist("Drop", vec![]).unwrap();
+		s.lib.toggle_pin(&format!("playlist:{}", keep.id));
+		s.lib.toggle_dislike(t("jNQXAC9IVRw"));
+		let keep_sid = sync_id(&keep);
+		let _ = drop;
+		let merged = json!({
+			"format": "betteryts-backup", "version": 1,
+			"settings": { "hiddenChannels": "Only This", "hiddenWords": "" },
+			"library": {
+				"favorites": [video(&t("dQw4w9WgXcQ"))],
+				"playlists": [{ "id": keep_sid, "name": "Kept and renamed", "items": [] }, { "id": "newone", "name": "From the website", "items": [] }],
+				"disliked": [], "subscriptions": [], "history": []
+			}
+		});
+		let mut st = Settings::default();
+		st.set_hidden(&["Old".into()], &[]);
+		import_with(&merged.to_string(), &mut s, &mut st, Mode::Sync).unwrap();
+		let names: Vec<&str> = s.lib.playlists.iter().map(|p| p.name.as_str()).collect();
+		assert!(names.contains(&"Kept and renamed") && names.contains(&"From the website") && !names.contains(&"Drop"));
+		assert!(s.lib.playlists.iter().any(|p| p.id == keep.id), "same local ID, so links and pins survive");
+		assert!(s.lib.pinned.contains(&format!("playlist:{}", keep.id)));
+		assert!(s.lib.disliked.is_empty(), "a dislike removed elsewhere is removed here");
+		assert_eq!(st.hidden_channels, vec!["Only This"], "sync replaces the hidden list instead of adding to it");
 	}
 
 	#[test]

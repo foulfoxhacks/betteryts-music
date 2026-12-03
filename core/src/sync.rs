@@ -401,6 +401,8 @@ pub struct SyncState {
 	pub ledger: Ledger,
 	#[serde(default)]
 	pub last_sync: Option<u64>,
+	#[serde(default)]
+	pub last_error: Option<String>,
 }
 
 impl SyncState {
@@ -413,6 +415,7 @@ impl SyncState {
 		self.snapshot.clear();
 		self.ledger.clear();
 		self.last_sync = None;
+		self.last_error = None;
 		Ok(normalized)
 	}
 
@@ -422,6 +425,7 @@ impl SyncState {
 			"code": self.code,
 			"version": self.version,
 			"lastSync": self.last_sync,
+			"lastError": self.last_error,
 			"items": self.snapshot.len(),
 		})
 	}
@@ -456,6 +460,7 @@ impl SyncStore {
 // ---------------------------------------------------------------------------------------------
 
 pub struct Outcome {
+	pub uploaded: bool,
 	/// True when this device's library gains something from the merge.
 	pub changed: bool,
 	pub version: u64,
@@ -541,7 +546,8 @@ pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -
 		let changed = signature(&merged_items) != signature(&mine);
 
 		let mut version = remote_version;
-		if remote_version == 0 || merged != remote_ledger {
+		let uploaded = remote_version == 0 || merged != remote_ledger;
+		if uploaded {
 			// Listening history is stripped from the upload, on a copy so this device keeps its own.
 			let mut upload = result.clone();
 			if let Some(lib) = upload.get_mut("library").and_then(Value::as_object_mut) {
@@ -568,7 +574,8 @@ pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -
 		state.snapshot = merged_items.iter().map(|(k, (h, _))| (k.clone(), h.clone())).collect();
 		state.ledger = merged;
 		state.last_sync = Some(now_ms);
-		return Ok(Outcome { changed, version, merged: result });
+		state.last_error = None;
+		return Ok(Outcome { changed, version, merged: result, uploaded });
 	}
 	Err("Other devices kept syncing at the same time; try again in a moment".into())
 }
@@ -583,6 +590,7 @@ pub fn erase(api: &Api, state: &mut SyncState) -> Result<(), String> {
 		state.snapshot.clear();
 		state.ledger.clear();
 		state.last_sync = None;
+		state.last_error = None;
 		return Ok(());
 	}
 	Err(failure(status, &body, "Couldn't erase the sync vault"))
@@ -591,13 +599,7 @@ pub fn erase(api: &Api, state: &mut SyncState) -> Result<(), String> {
 /// Applies a merged backup: the synced sections become exactly what the merge decided, so
 /// removals on another device reach this one. Play statistics, pins and the queue stay.
 pub fn apply(merged: &Value, store: &mut Store, settings: &mut Settings) -> Result<(), String> {
-	store.lib.smart.clear();
-	store.lib.disliked.clear();
-	if merged.get("settings").is_some() {
-		settings.set_hidden(&[], &[]);
-		settings.sponsor_categories.clear();
-	}
-	backup::import_with(&merged.to_string(), store, settings, Mode::Replace)?;
+	backup::import_with(&merged.to_string(), store, settings, Mode::Sync)?;
 	Ok(())
 }
 
@@ -849,6 +851,7 @@ mod tests {
 		let mut store = Store::in_memory();
 		let mut settings = Settings::default();
 		store.lib.toggle_favorite(track("ooooooooooo"));
+		store.lib.add_history(track("local:42"), 17);
 		store.lib.toggle_dislike(track("hhhhhhhhhhh"));
 		store.lib.create_playlist("Gone", vec![track("ooooooooooo")]);
 		settings.set_hidden(&["Hidden".into()], &[]);
@@ -861,6 +864,7 @@ mod tests {
 		assert_eq!(store.lib.favorites.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["nnnnnnnnnnn"]);
 		assert!(store.lib.is_disliked("hhhhhhhhhhh"));
 		assert!(store.lib.playlists.is_empty(), "a playlist the merge dropped is gone");
+		assert_eq!(store.lib.history[0].track.id, "local:42", "applying sync keeps device history");
 		assert_eq!(settings.hidden_channels, ["Only this"]);
 		assert_eq!(settings.sponsor_categories, ["sponsor"]);
 	}

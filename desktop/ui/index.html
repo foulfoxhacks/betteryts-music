@@ -9,46 +9,80 @@
 </head>
 <body>
 <div id="splash"><img src="logo.png" alt="BetterYTS: Open, Watch, Build"><p>BetterYTS Music · by FoulFoxHacks</p></div>
-<aside id="side">
-  <img class="logo" src="logo.png" alt="BetterYTS">
-  <nav>
-    <button data-tab="home" class="on">Home</button>
-    <button data-tab="search">Search</button>
-    <button data-tab="library">Library</button>
-    <button data-tab="stations">Stations</button>
-    <button data-tab="insights">Insights</button>
-    <button data-tab="link">Link</button>
-    <button data-tab="settings">Settings</button>
-  </nav>
-  <p class="credit">by FoulFoxHacks</p>
+
+<aside id="side" aria-label="Navigation">
+  <div class="brand"><img src="logo.png" alt=""><b>BetterYTS</b><button id="collapse" class="icon" title="Collapse sidebar" aria-label="Collapse sidebar">«</button></div>
+  <nav id="nav"></nav>
+  <div class="side-head"><span>Your playlists</span><button id="new-playlist" class="icon" title="New playlist" aria-label="New playlist">+</button></div>
+  <ul id="side-playlists" class="side-list"></ul>
+  <div class="side-head"><span>Recent plays</span></div>
+  <ul id="side-recent" class="side-list"></ul>
 </aside>
-<main id="main"></main>
-<section id="right">
+
+<header id="top">
+  <button id="back" class="icon" title="Back (Alt+←)" aria-label="Back">‹</button>
+  <button id="forward" class="icon" title="Forward (Alt+→)" aria-label="Forward">›</button>
+  <div class="search">
+    <input id="q" type="search" placeholder="Search songs, artists, playlists, or paste a YouTube link" autocomplete="off" aria-label="Search">
+    <ul id="suggest" class="suggest" hidden></ul>
+  </div>
+  <span id="sync-badge" class="badge" hidden title="Sync"></span>
+  <button id="open-settings" class="icon" title="Settings" aria-label="Settings">⚙</button>
+  <button id="avatar" class="avatar" title="Your profile" aria-label="Your profile">Y</button>
+</header>
+
+<main id="main" tabindex="-1"></main>
+
+<section id="right" aria-label="Now playing">
   <div id="video"><div id="yt"></div></div>
-  <div id="now"><b id="nowTitle">Nothing playing</b><span id="nowArtist"></span></div>
+  <div class="now-info">
+    <b id="nowTitle">Nothing playing</b>
+    <a id="nowArtist" href="#" class="muted"></a>
+    <span id="nowSource" class="muted small"></span>
+  </div>
   <div class="row" id="nowActions">
-    <button id="like" title="Like (L)">♡</button>
-    <button id="dislike" title="Dislike: stations never play it">Dislike</button>
-    <button id="radio" title="Start a station from this song">Radio</button>
+    <button id="like" class="pill" title="Like (Ctrl+L)">♡ Like</button>
+    <button id="dislike" class="pill" title="Dislike: stations never play it">Dislike</button>
+    <button id="add-to" class="pill" title="Add to playlist">+ Playlist</button>
+    <button id="radio" class="pill" title="Start a station from this song">Radio</button>
+    <button id="share" class="pill" title="Copy a clean link">Share</button>
   </div>
-  <h3 id="queueHead">Up next</h3>
-  <ol id="queue"></ol>
+  <div class="tabs" role="tablist">
+    <button data-rtab="queue" class="on">Up next</button>
+    <button data-rtab="lyrics">Lyrics</button>
+    <button data-rtab="info">Info</button>
+  </div>
+  <div id="rbody"></div>
 </section>
+
 <footer id="bar">
-  <div class="ctl">
-    <button id="prev" title="Previous (Shift+←)">⏮</button>
-    <button id="play" title="Play/pause (Space)">▶</button>
-    <button id="next" title="Next (Shift+→)">⏭</button>
-    <button id="shuffle" title="Shuffle">⤮</button>
-    <button id="repeat" title="Repeat">↻</button>
+  <div class="bar-now">
+    <img id="bar-art" src="logo.png" alt="">
+    <div class="bar-text"><b id="bar-title">BetterYTS Music</b><span id="bar-artist" class="muted"></span></div>
+    <button id="bar-like" class="icon" title="Like" aria-label="Like">♡</button>
   </div>
-  <span id="pos">0:00</span>
-  <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
-  <span id="dur">0:00</span>
-  <select id="speed" aria-label="Speed"><option>0.5</option><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select>
-  <input id="vol" type="range" min="0" max="1000" value="1000" aria-label="Volume" title="Volume (↑/↓)">
-  <span id="volText">100%</span>
+  <div class="bar-mid">
+    <div class="ctl">
+      <button id="shuffle" class="icon" title="Shuffle (Ctrl+S)" aria-label="Shuffle">⤮</button>
+      <button id="prev" class="icon" title="Previous (Shift+←)" aria-label="Previous">⏮</button>
+      <button id="play" class="play" title="Play/pause (Space)" aria-label="Play">▶</button>
+      <button id="next" class="icon" title="Next (Shift+→)" aria-label="Next">⏭</button>
+      <button id="repeat" class="icon" title="Repeat (Ctrl+R)" aria-label="Repeat">↻</button>
+    </div>
+    <div class="progress"><span id="pos">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="dur">0:00</span></div>
+  </div>
+  <div class="bar-right">
+    <select id="speed" aria-label="Playback speed" title="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+    <span class="vol"><span aria-hidden="true">🔊</span><input id="vol" type="range" min="0" max="1000" value="1000" aria-label="Volume" title="Volume (↑/↓)"></span>
+    <span id="volText" class="muted small">100%</span>
+    <button id="toggle-right" class="icon" title="Show/hide the now-playing panel" aria-label="Now-playing panel">▤</button>
+    <button id="full" class="icon" title="Full player" aria-label="Full player">⛶</button>
+    <button id="mini" class="icon" title="Mini player (Ctrl+M)" aria-label="Mini player">▣</button>
+  </div>
 </footer>
+
+<div id="ctx" class="ctx" role="menu" hidden></div>
+<div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>
 <div id="toast" role="status"></div>
 <script src="app.js"></script>
 </body>

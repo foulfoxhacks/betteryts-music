@@ -541,6 +541,20 @@ pub fn segments(api: &Api, id: &str, categories: &[String]) -> Result<Vec<Segmen
 	Ok(parse_segments_for(&api.get_json(&format!("/api/segments/{}", enc(id)), &[("categories", &cats.join(","))])?, &cats))
 }
 
+/// DeArrow titles for video IDs (the website's /api/branding batch), id → title. Missing or failed
+/// look-ups are simply absent; titles are cleaned like any other text from the network.
+pub fn dearrow_titles(api: &Api, ids: &[String]) -> std::collections::HashMap<String, String> {
+	let ids: Vec<&String> = ids.iter().filter(|i| i.len() == 11 && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).take(30).collect();
+	if ids.is_empty() {
+		return Default::default();
+	}
+	let joined = ids.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",");
+	let Ok(v) = api.get_json("/api/branding", &[("ids", &joined)]) else { return Default::default() };
+	v.as_object()
+		.map(|o| o.iter().filter_map(|(id, b)| b.get("title").and_then(Value::as_str).map(|t| (id.clone(), t.chars().filter(|c| !c.is_control()).take(200).collect::<String>().trim().to_string()))).filter(|(_, t)| !t.is_empty()).collect())
+		.unwrap_or_default()
+}
+
 pub fn dislikes(api: &Api, id: &str) -> Result<Value, String> {
 	match api.get_json(&format!("/api/dislikes/{}", enc(id)), &[]) {
 		Ok(v) => Ok(json!({ "likes": v.get("likes"), "dislikes": v.get("dislikes") })),

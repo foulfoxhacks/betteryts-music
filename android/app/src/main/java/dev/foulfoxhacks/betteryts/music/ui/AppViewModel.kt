@@ -100,12 +100,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         message = text
     }
 
-    /** BetterYTS Sync: this device's code and when it last synced (Settings › Sync). */
-    var sync by mutableStateOf<Core.SyncInfo?>(null)
-        private set
-    var syncBusy by mutableStateOf(false)
-        private set
-
     /** Dialogs: "Add to playlist" for a track, and "New playlist" (optionally pre-filled). */
     var playlistPickerFor by mutableStateOf<Track?>(null)
     var newPlaylistWith by mutableStateOf<List<Track>?>(null)
@@ -183,7 +177,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             library = Core.library()
             statsSwitchedOff = library.statsOff
             queue = Core.queueGet()
-            sync = Core.syncGet()
             restoreQueue()
         } catch (e: CoreException) {
             message = e.message
@@ -192,24 +185,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
 
     init {
         refreshFeed()
-        autoSync()
-    }
-
-    /** Syncs quietly on launch when the last sync is a few hours old (the button is in Settings). */
-    private fun autoSync() = viewModelScope.launch {
-        ready.join()
-        val s = sync ?: return@launch
-        if (!s.enabled || System.currentTimeMillis() - (s.lastSync ?: 0) < 3 * 60 * 60 * 1000) return@launch
-        try {
-            val (changed, lib, info) = Core.syncNow()
-            sync = info
-            if (changed && lib != null) {
-                library = lib
-                refreshFeed()
-            }
-        } catch (_: CoreException) {
-            // Offline or a busy vault: the user can sync from Settings.
-        }
     }
 
     /** Runs after the core is initialised; core errors become a snackbar message. */
@@ -445,6 +420,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         p.applySpeed(speed)
         p.setVolumePercent(curve(volumeSlider))
         p.skipSilence = skipSilence
+        if (captionsDefault) p.captionsByDefault(java.util.Locale.getDefault().language)
         p.onFxReady = { fx -> applyFx(fx) }
         p.fx?.let(::applyFx)
         // The activity was recreated with something in the queue: cue it, don't blast it.
@@ -738,6 +714,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** The volume the player actually uses, in percent (shown next to the slider). */
     val volumePercent: Float get() = curve(volumeSlider)
 
+    /** Show captions in the phone's language whenever a video has them (the website's setting too). */
+    var captionsDefault by mutableStateOf(playPrefs.getBoolean("captionsDefault", false))
+        private set
+
+    fun updateCaptionsDefault(on: Boolean) {
+        captionsDefault = on
+        playPrefs.edit().putBoolean("captionsDefault", on).apply()
+        player?.captionsByDefault(if (on) java.util.Locale.getDefault().language else null)
+    }
+
     fun setVolume(slider: Float) {
         volumeSlider = slider.coerceIn(0f, 1f)
         player?.setVolumePercent(curve(volumeSlider))
@@ -944,6 +930,78 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
         player?.load(t.id, resumePosition(t))
         onTrackChanged(t)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Sync: end-to-end encrypted, with the website, the desktop app and other phones.
+    // ---------------------------------------------------------------------------------------
+
+    var syncStatus by mutableStateOf(Core.SyncStatus(false, 0, null))
+        private set
+    var syncBusy by mutableStateOf(false)
+        private set
+    /** Shown once after turning sync on, or on request (Show code). */
+    var syncCodeShown by mutableStateOf<String?>(null)
+    private var syncJob: Job? = null
+
+    fun refreshSync() = io { syncStatus = Core.syncStatus() }
+
+    fun startSync(code: String?) = io {
+        syncBusy = true
+        try {
+            val (c, lib) = Core.syncStart(code?.trim())
+            lib?.let { library = it }
+            syncCodeShown = c
+            settings = Core.settings()
+            smartPlaylists = Core.smartList()
+            message = if (code == null) "Sync is on. Enter the code on your other devices." else "Joined: your library is synced"
+        } finally {
+            syncBusy = false
+            syncStatus = Core.syncStatus()
+        }
+    }
+
+    fun showSyncCode() = io { syncCodeShown = Core.syncCode() }
+
+    fun syncNow(quiet: Boolean = false) {
+        if (!syncStatus.enabled || syncBusy) return
+        viewModelScope.launch {
+            ready.join()
+            syncBusy = true
+            try {
+                val (lib, changed) = Core.syncNow()
+                if (changed) {
+                    lib?.let { library = it }
+                    settings = Core.settings()
+                    smartPlaylists = Core.smartList()
+                    if (!quiet) message = "Synced"
+                } else if (!quiet) {
+                    message = "Already up to date"
+                }
+            } catch (e: CoreException) {
+                if (!quiet) message = e.message
+            } finally {
+                syncBusy = false
+                syncStatus = try { Core.syncStatus() } catch (_: CoreException) { syncStatus }
+            }
+        }
+    }
+
+    fun leaveSync(erase: Boolean) = io {
+        Core.syncLeave(erase)
+        syncCodeShown = null
+        syncStatus = Core.syncStatus()
+        message = if (erase) "Sync off; the server copy was deleted" else "Sync off on this phone"
+    }
+
+    /** Library changes sync a few seconds later (batched). */
+    private fun scheduleSync() {
+        if (!syncStatus.enabled) return
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
+            delay(5_000)
+            syncNow(quiet = true)
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -2011,47 +2069,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         message = if (parts.isEmpty()) "Backup checked: nothing new to add" else "Imported " + parts.joinToString(", ")
     }
 
-    // ---- BetterYTS Sync: end-to-end encrypted library sync (core/src/sync.rs) ----
-
-    fun newSyncCode() = io {
-        sync = Core.syncNewCode()
-        say("New sync code ready. Sync now to upload this library, then enter the same code on your other devices.")
-    }
-
-    fun setSyncCode(code: String) = io {
-        sync = Core.syncSetCode(code)
-        runSync()
-    }
-
-    fun syncNow() = io { runSync() }
-
-    private suspend fun runSync() {
-        syncBusy = true
-        try {
-            val (changed, lib, info) = Core.syncNow()
-            sync = info
-            if (changed && lib != null) {
-                library = lib
-                smartPlaylists = Core.smartList()
-                refreshFeed()
-            }
-            say(if (changed) "Synced: this library took on what the other devices changed" else "Synced: everything was already up to date")
-        } finally {
-            syncBusy = false
-        }
-    }
-
-    fun turnOffSync() = io {
-        Core.syncOff()
-        sync = Core.syncGet()
-        say("Sync is off on this phone. The library stays here.")
-    }
-
-    fun eraseSyncVault() = io {
-        sync = Core.syncErase()
-        say("The encrypted copy on BetterYTS was deleted. Every device keeps its own library.")
-    }
-
     /** Settings › Hidden: comma- or line-separated lists, cleaned by the core. */
     fun setHidden(channels: String, words: String) = io {
         fun split(s: String) = s.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
@@ -2795,6 +2812,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         viewModelScope.launch {
             ready.join()
             try {
+                syncStatus = Core.syncStatus()
+                if (syncStatus.enabled) syncNow(quiet = true)
                 stations = Core.stations()
                 // The restored queue was riding a station: keep riding it.
                 if (queue.current != null) station = stations.current
@@ -2802,6 +2821,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             } catch (_: CoreException) {
             }
             updater.check(auto = true)
+        }
+        // Sync after library changes, and every 5 minutes while the app is open.
+        viewModelScope.launch {
+            ready.join()
+            var first = true
+            androidx.compose.runtime.snapshotFlow { library }.collect {
+                if (first) first = false else if (!syncBusy) scheduleSync()
+            }
+        }
+        viewModelScope.launch {
+            while (true) {
+                delay(300_000)
+                syncNow(quiet = true)
+            }
         }
     }
 }
