@@ -244,6 +244,17 @@ impl HistorySyncState {
         self.enabled = false;
         self.last_error = None;
     }
+
+    /// Starts a new history-vault baseline after the server copy was explicitly erased or expired.
+    /// This is a separate user-confirmed action; ordinary opt-out/opt-in preserves deletion history.
+    pub fn reset_baseline(&mut self) {
+        self.version = 0;
+        self.snapshot.clear();
+        self.ledger.clear();
+        self.last_sync = None;
+        self.last_error = None;
+        self.enabled = true;
+    }
 }
 
 pub struct HistorySyncStore {
@@ -431,6 +442,28 @@ mod tests {
         assert!(stale.entries.is_empty());
         let replay = merge_history(&Snapshot::new(), &tombstones, &[json!({"id":"aaaaaaaaaaa","at":600})], &[], &tombstones, 1000).unwrap();
         assert_eq!(replay.entries[0]["at"], 600);
+    }
+
+    #[test]
+    fn explicit_reset_clears_only_the_shared_baseline_and_reenables_sharing() {
+        let mut state = HistorySyncState {
+            code: Some(sync::code_of(&[7u8; 32])),
+            enabled: false,
+            version: 9,
+            snapshot: Snapshot::from([("h:aaaaaaaaaaa".into(), "100".into())]),
+            ledger: Ledger::from([("h:aaaaaaaaaaa".into(), (100, Some("100".into())))]),
+            last_sync: Some(500),
+            last_error: Some("The shared history vault is missing or was erased".into()),
+        };
+        let code = state.code.clone();
+        state.reset_baseline();
+        assert!(state.enabled);
+        assert_eq!(state.code, code);
+        assert_eq!(state.version, 0);
+        assert!(state.snapshot.is_empty());
+        assert!(state.ledger.is_empty());
+        assert_eq!(state.last_sync, None);
+        assert_eq!(state.last_error, None);
     }
 
     #[test]

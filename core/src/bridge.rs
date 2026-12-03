@@ -962,6 +962,18 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			s.history_sync.save()?;
 			Ok(s.history_sync.state.view())
 		}),
+		"historySync.reset" => {
+			let _operation = HISTORY_SYNC_OPERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+			with_state(|s| {
+				if s.sync.state.code.as_deref() != s.history_sync.state.code.as_deref()
+					|| s.sync.state.code.is_none() {
+					return Err(CoreError::invalid("Turn on the matching library Sync code before starting a new history vault"));
+				}
+				s.history_sync.state.reset_baseline();
+				s.history_sync.save()?;
+				Ok(s.history_sync.state.view())
+			})
+		},
 		"historySync.now" => {
 			let _operation = HISTORY_SYNC_OPERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 			let (api, mut history_state, local_entries, before_library) = with_state(|s| {
@@ -999,6 +1011,11 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 				Err(message) => {
 					let _ = with_state(|s| {
 						if s.history_sync.state == state_before {
+							// An opt-in isn't accepted until its first remote round-trip succeeds. This
+							// prevents a device that never synced from recreating a vault after an erase.
+							if s.history_sync.state.version == 0 && s.history_sync.state.last_sync.is_none() {
+								s.history_sync.state.enabled = false;
+							}
 							s.history_sync.state.last_error = Some(message.clone());
 							s.history_sync.save()?;
 						}

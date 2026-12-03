@@ -1058,6 +1058,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         message = "History sharing stopped on this device; the server copy remains"
     }
 
+    val historySyncNeedsReset: Boolean
+        get() = historySyncStatus.lastError?.contains("history vault is missing or was erased", ignoreCase = true) == true
+
+    fun resetHistorySync() = io {
+        historySyncBusy = true
+        try {
+            historySyncStatus = Core.historySyncReset()
+            syncHistoryRound(quiet = true)
+            message = "A new shared history vault was started on this device"
+        } finally {
+            historySyncBusy = false
+            historySyncStatus = Core.historySyncStatus()
+        }
+    }
+
     fun eraseHistorySync() = io {
         historySyncBusy = true
         try {
