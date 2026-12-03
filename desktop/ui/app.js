@@ -1260,7 +1260,7 @@ const settingsPages = {
     ].map(([k, v]) => el('div', { class: 'setting' }, el('code', { text: k }), el('span', { class: 'muted', text: v })))));
   },
   privacy(b) {
-    b.append(el('h2', { style: 'margin-top:0', text: 'Privacy' }), el('p', { text: 'No account, no ads, no analytics. Your library, history and stats are stored on this computer.' }),
+    b.append(el('h2', { style: 'margin-top:0', text: 'Privacy' }), el('p', { text: 'No account, no ads, no analytics. Your library and history are stored on this computer; listening history stays local unless you enable separate encrypted history sharing. Local-file plays and listening statistics remain local.' }),
       el('ul', { class: 'muted' }, el('li', { text: 'Searches and pages: the BetterYTS API (yts.foulfoxhacks.dev). No ID or account is sent.' }), el('li', { text: 'Playback: YouTube, through the no-cookie embedded player.' }), el('li', { text: 'Radio song lists: YouTube Music.' }), el('li', { text: 'Lyrics (if on): LRCLIB. SponsorBlock/DeArrow/dislike counts (if on): through BetterYTS.' }), el('li', { text: 'Sync (if on): an encrypted blob the server can\'t read.' }), el('li', { text: 'ListenBrainz (if connected): the songs you finish.' })),
       actionRow('Listening stats', 'The numbers behind Insights, Made for you and smart playlists.', el('button', { text: 'Clear stats', onclick: async () => { if (await confirmBox('Clear listening stats?', 'Insights and play counts start over. Your history and likes stay.', 'Clear')) libOp('library.clearStats', {}, 'Stats cleared'); } })),
       actionRow('Privacy policy', '', el('button', { text: 'Read online', onclick: () => openLink('https://yts.foulfoxhacks.dev/privacy.html') })));

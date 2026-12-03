@@ -30,6 +30,9 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+// History sync and erase share one operation lock. Without it, an initial PUT could race a
+// DELETE that sees a not-yet-created vault and recreate it after the erase action returns.
+static HISTORY_SYNC_OPERATION: Mutex<()> = Mutex::new(());
 /// The app's data folder (from `init`), for files outside the State such as the link identity.
 static DATA_DIR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -960,6 +963,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			Ok(s.history_sync.state.view())
 		}),
 		"historySync.now" => {
+			let _operation = HISTORY_SYNC_OPERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 			let (api, mut history_state, local_entries, before_library) = with_state(|s| {
 				if !s.history_sync.state.enabled {
 					return Err(CoreError::invalid("Listening-history sharing is turned off on this device"));
@@ -970,9 +974,20 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 				let mut entries = Vec::new();
 				for item in &s.store.lib.history {
 					if !crate::backup::is_video_id(&item.track.id) { continue; }
-					let mut value = to_value(&item.track)?;
-					value["at"] = json!(item.played_at);
-					entries.push(value);
+					// Keep the wire shape identical to website backups/history cards, not the
+					// Rust-only Track field names (artist / artistId).
+					entries.push(json!({
+						"id": item.track.id,
+						"title": item.track.title,
+						"channel": item.track.artist,
+						"channelRef": item.track.artist_id,
+						"thumbnail": item.track.thumbnail,
+						"duration": item.track.duration,
+						"durationSeconds": item.track.duration_seconds,
+						"live": item.track.live,
+						"plays": item.track.plays,
+						"at": item.played_at
+					}));
 				}
 				entries.sort_by(|a, b| b["at"].as_u64().cmp(&a["at"].as_u64()));
 				entries.truncate(300);
@@ -999,15 +1014,23 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 				let shared_ids: std::collections::HashSet<String> = history_state.ledger.keys()
 					.filter_map(|key| key.strip_prefix("h:").map(str::to_string)).collect();
 				let mut shared_entries = Vec::new();
-				for mut value in outcome.entries.clone() {
+				for value in &outcome.entries {
 					let at = value.get("at").and_then(Value::as_u64).ok_or_else(|| CoreError::from("The shared history returned an invalid play timestamp"))?;
-					if let Some(object) = value.as_object_mut() {
-						object.remove("at");
-						object.insert("playedAt".into(), json!(at));
-					}
-					let entry: crate::library::HistoryEntry = serde_json::from_value(value)
-						.map_err(|_| CoreError::from("The shared history returned an invalid entry"))?;
-					shared_entries.push(entry);
+					let id = value.get("id").and_then(Value::as_str).ok_or_else(|| CoreError::from("The shared history returned an invalid video ID"))?;
+					let track = crate::model::Track {
+						id: id.to_string(),
+						title: value.get("title").and_then(Value::as_str).unwrap_or(id).to_string(),
+						artist: value.get("channel").and_then(Value::as_str)
+							.or_else(|| value.get("artist").and_then(Value::as_str)).unwrap_or("").to_string(),
+						artist_id: value.get("channelRef").and_then(Value::as_str)
+							.or_else(|| value.get("artistId").and_then(Value::as_str)).map(str::to_string),
+						thumbnail: value.get("thumbnail").and_then(Value::as_str).map(str::to_string),
+						duration: value.get("duration").and_then(Value::as_str).map(str::to_string),
+						duration_seconds: value.get("durationSeconds").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+						live: value.get("live").and_then(Value::as_bool).unwrap_or(false),
+						plays: value.get("plays").and_then(Value::as_str).map(str::to_string),
+					};
+					shared_entries.push(crate::library::HistoryEntry { track, played_at: at });
 				}
 				let local_files: Vec<_> = s.store.lib.history.iter()
 					.filter(|entry| entry.track.id.starts_with("local:")).cloned().collect();
@@ -1046,6 +1069,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			})
 		}
 		"historySync.erase" => {
+			let _operation = HISTORY_SYNC_OPERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 			let (api, mut history_state) = with_state(|s| Ok((s.api.clone(), s.history_sync.state.clone())))?;
 			let state_before = history_state.clone();
 			crate::history_sync::erase(&api, &mut history_state).map_err(CoreError::from)?;
