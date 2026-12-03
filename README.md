@@ -186,3 +186,7 @@ doesn't need Google Play services. Setup and the Google Cloud steps: [docs/googl
 Sharing a YouTube or YouTube Music link to the app plays it (songs), opens it (playlists,
 artists) or searches it. `music.youtube.com` and `yts.foulfoxhacks.dev` links can open the app
 directly.
+
+## License
+
+Original BetterYTS Music source code and project documentation are licensed under the MIT License. See [LICENSE](LICENSE). YouTube services, embedded playback, third-party libraries, and their trademarks remain subject to their respective terms and licenses.
