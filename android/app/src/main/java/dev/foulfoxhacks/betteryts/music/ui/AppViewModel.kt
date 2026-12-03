@@ -981,11 +981,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         private set
     var syncBusy by mutableStateOf(false)
         private set
+    var historySyncStatus by mutableStateOf(Core.HistorySyncStatus(false, 0, null, false))
+        private set
+    var historySyncBusy by mutableStateOf(false)
+        private set
     /** Shown once after turning sync on, or on request (Show code). */
     var syncCodeShown by mutableStateOf<String?>(null)
     private var syncJob: Job? = null
+    private var historySyncJob: Job? = null
 
-    fun refreshSync() = io { syncStatus = Core.syncStatus() }
+    fun refreshSync() = io {
+        syncStatus = Core.syncStatus()
+        historySyncStatus = Core.historySyncStatus()
+    }
 
     fun startSync(code: String?) = io {
         syncBusy = true
@@ -999,6 +1007,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         } finally {
             syncBusy = false
             syncStatus = Core.syncStatus()
+            historySyncStatus = Core.historySyncStatus()
         }
     }
 
@@ -1019,29 +1028,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
                 } else if (!quiet) {
                     message = "Already up to date"
                 }
+                historySyncStatus = Core.historySyncStatus()
+                if (historySyncStatus.enabled) syncHistoryRound(quiet = true)
             } catch (e: CoreException) {
                 if (!quiet) message = e.message
             } finally {
                 syncBusy = false
                 syncStatus = try { Core.syncStatus() } catch (_: CoreException) { syncStatus }
+                historySyncStatus = try { Core.historySyncStatus() } catch (_: CoreException) { historySyncStatus }
             }
         }
+    }
+
+    fun enableHistorySync() = io {
+        historySyncBusy = true
+        try {
+            historySyncStatus = Core.historySyncEnable()
+            syncHistoryRound(quiet = true)
+            message = "Listening-history sharing enabled on this device"
+        } finally {
+            historySyncBusy = false
+            historySyncStatus = Core.historySyncStatus()
+        }
+    }
+
+    fun disableHistorySync() = io {
+        Core.historySyncDisable()
+        historySyncStatus = Core.historySyncStatus()
+        message = "History sharing stopped on this device; the server copy remains"
+    }
+
+    fun eraseHistorySync() = io {
+        historySyncBusy = true
+        try {
+            Core.historySyncErase()
+            historySyncStatus = Core.historySyncStatus()
+            message = "Shared history copy erased; this phone's local history remains"
+        } finally {
+            historySyncBusy = false
+            historySyncStatus = Core.historySyncStatus()
+        }
+    }
+
+    fun syncHistoryNow(quiet: Boolean = false) {
+        if (!historySyncStatus.enabled || historySyncBusy) return
+        viewModelScope.launch {
+            ready.join()
+            historySyncBusy = true
+            try {
+                syncHistoryRound(quiet)
+            } catch (e: CoreException) {
+                if (!quiet) message = e.message
+                historySyncStatus = try { Core.historySyncStatus() } catch (_: CoreException) { historySyncStatus }
+            } finally {
+                historySyncBusy = false
+                historySyncStatus = try { Core.historySyncStatus() } catch (_: CoreException) { historySyncStatus }
+            }
+        }
+    }
+
+    private suspend fun syncHistoryRound(quiet: Boolean) {
+        if (!historySyncStatus.enabled) return
+        val (lib, changed) = Core.historySyncNow()
+        if (changed) {
+            lib?.let { library = it }
+            if (!quiet) message = "Listening history synced"
+        } else if (!quiet) {
+            message = "History already up to date"
+        }
+        historySyncStatus = Core.historySyncStatus()
     }
 
     fun leaveSync(erase: Boolean) = io {
         Core.syncLeave(erase)
         syncCodeShown = null
         syncStatus = Core.syncStatus()
-        message = if (erase) "Sync off; the server copy was deleted" else "Sync off on this phone"
+        historySyncStatus = Core.historySyncStatus()
+        message = if (erase) "Sync off; the library server copy was deleted" else "Sync off on this phone"
     }
 
-    /** Library changes sync a few seconds later (batched). */
+    /** Library and opted-in history changes sync a few seconds later (batched). */
     private fun scheduleSync() {
-        if (!syncStatus.enabled) return
-        syncJob?.cancel()
-        syncJob = viewModelScope.launch {
-            delay(5_000)
-            syncNow(quiet = true)
+        if (syncStatus.enabled) {
+            syncJob?.cancel()
+            syncJob = viewModelScope.launch {
+                delay(5_000)
+                syncNow(quiet = true)
+            }
+        }
+        if (historySyncStatus.enabled) {
+            historySyncJob?.cancel()
+            historySyncJob = viewModelScope.launch {
+                delay(5_000)
+                syncHistoryNow(quiet = true)
+            }
         }
     }
 
@@ -2890,7 +2970,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             ready.join()
             try {
                 syncStatus = Core.syncStatus()
+                historySyncStatus = Core.historySyncStatus()
                 if (syncStatus.enabled) syncNow(quiet = true)
+                else if (historySyncStatus.enabled) syncHistoryNow(quiet = true)
                 stations = Core.stations()
                 // The restored queue was riding a station: keep riding it.
                 if (queue.current != null) station = stations.current
@@ -2910,7 +2992,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         viewModelScope.launch {
             while (true) {
                 delay(300_000)
-                syncNow(quiet = true)
+                if (syncStatus.enabled) syncNow(quiet = true)
+                else if (historySyncStatus.enabled) syncHistoryNow(quiet = true)
             }
         }
     }

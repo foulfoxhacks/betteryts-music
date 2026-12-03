@@ -522,6 +522,38 @@ function applyBehaviour() {
 
 // ---------- sync ----------
 let syncTimer = 0, syncing = false, syncState = { enabled: false };
+let historySyncTimer = 0, historySyncing = false, historySyncState = { enabled: false, librarySyncEnabled: false };
+
+async function syncHistoryNow(quiet = true) {
+  if (historySyncing) return;
+  historySyncing = true;
+  try {
+    const status = await core('historySync.status');
+    historySyncState = status.state || { enabled: false };
+    historySyncState.librarySyncEnabled = status.librarySyncEnabled;
+    if (!historySyncState.enabled) return;
+    const result = await core('historySync.now');
+    const updated = await core('historySync.status');
+    historySyncState = updated.state || historySyncState;
+    historySyncState.librarySyncEnabled = updated.librarySyncEnabled;
+    if (result.changed) {
+      library = result.library;
+      renderSide();
+      if (['home', 'library', 'userPlaylist', 'liked'].includes(route.view)) render();
+      if (!quiet) toast('Listening history synced');
+    } else if (!quiet) toast('Listening history already up to date');
+  } catch (error) {
+    const updated = await core('historySync.status').catch(() => null);
+    if (updated) {
+      historySyncState = updated.state || historySyncState;
+      historySyncState.librarySyncEnabled = updated.librarySyncEnabled;
+    }
+    if (!quiet) fail(error);
+  } finally {
+    historySyncing = false;
+  }
+}
+
 async function syncNow(quiet = true) {
   if (syncing) return;
   syncing = true; renderSyncBadge('Syncing…');
@@ -534,8 +566,17 @@ async function syncNow(quiet = true) {
     else if (!quiet) toast('Already up to date');
   } catch (e) { syncState = await core('sync.status').catch(() => syncState); if (!quiet) fail(e); } finally { syncing = false; renderSyncBadge(); }
 }
-function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(true), 5000); }
-setInterval(() => syncNow(true), 300_000);
+
+function scheduleSync() {
+  clearTimeout(syncTimer);
+  if (syncState.enabled) syncTimer = setTimeout(() => syncNow(true), 5000);
+  clearTimeout(historySyncTimer);
+  if (historySyncState.enabled) historySyncTimer = setTimeout(() => syncHistoryNow(true), 5000);
+}
+setInterval(() => {
+  syncNow(true);
+  syncHistoryNow(true);
+}, 300_000);
 function renderSyncBadge(text) {
   const b = $('sync-badge'); b.hidden = false;
   b.textContent = text || (syncState.enabled ? (syncState.lastError ? '⚠ Sync problem' : `✓ Synced${syncState.lastSync ? ' ' + ago(syncState.lastSync) : ''}`) : 'Sync off');
@@ -1139,7 +1180,10 @@ const settingsPages = {
   async sync(b) {
     b.append(el('h2', { style: 'margin-top:0', text: 'Encrypted sync' }), el('p', { class: 'muted', text: 'Keep this library the same on the website, your phone and other computers. End-to-end encrypted: the server only stores what it can\'t read. No account; your sync code is the key.' }));
     const st = await core('sync.status').catch(() => ({ enabled: false }));
+    const hs = await core('historySync.status').catch(() => ({ enabled: false, librarySyncEnabled: false, state: { enabled: false } }));
     syncState = st; renderSyncBadge();
+    historySyncState = hs.state || { enabled: false };
+    historySyncState.librarySyncEnabled = hs.librarySyncEnabled;
     const codeBox = el('code', { class: 'code' }); codeBox.hidden = true;
     const showCode = (c) => { codeBox.textContent = c; codeBox.hidden = false; };
     if (!st.enabled) {
@@ -1149,10 +1193,51 @@ const settingsPages = {
     } else {
       b.append(el('div', { class: 'panel' }, el('p', {}, el('b', { text: 'Sync is on' })), el('p', { class: 'muted', text: `Last synced ${st.lastSync ? new Date(st.lastSync).toLocaleString() : 'not yet'}` }), st.lastError ? el('p', { class: 'err', text: st.lastError }) : null,
         el('div', { class: 'row' }, el('button', { class: 'primary', text: 'Sync now', onclick: async () => { await syncNow(false); render(); } }), el('button', { text: 'Show code', onclick: async () => showCode(await core('sync.code')) }), el('button', { text: 'Copy code', onclick: async () => copy(await core('sync.code'), 'Sync code copied') }),
-          el('button', { text: 'Turn off…', onclick: async () => { const choice = await modal((close) => [el('h2', { text: 'Turn off sync?' }), el('p', { class: 'muted', text: 'Your library stays on this computer either way.' }), el('div', { class: 'row', style: 'justify-content:flex-end' }, el('button', { text: 'Cancel', onclick: () => close(null) }), el('button', { text: 'Turn off, keep server copy', onclick: () => close('keep') }), el('button', { class: 'primary', text: 'Turn off and erase server copy', onclick: () => close('erase') }))]); if (!choice) return; try { await core('sync.leave', { erase: choice === 'erase' }); syncState = { enabled: false }; renderSyncBadge(); render(); } catch (e) { fail(e); } } }))),
-        el('p', { class: 'small muted', text: 'Anyone with the code can read your synced library. Keep it like a password.' }), codeBox);
+          el('button', { text: 'Turn off…', onclick: async () => { const choice = await modal((close) => [el('h2', { text: 'Turn off sync?' }), el('p', { class: 'muted', text: 'Your library stays on this computer either way.' }), el('div', { class: 'row', style: 'justify-content:flex-end' }, el('button', { text: 'Cancel', onclick: () => close(null) }), el('button', { text: 'Turn off, keep server copy', onclick: () => close('keep') }), el('button', { class: 'primary', text: 'Turn off and erase server copy', onclick: () => close('erase') }))]); if (!choice) return; try { await core('sync.leave', { erase: choice === 'erase' }); syncState = { enabled: false }; historySyncState = (await core('historySync.status')).state; renderSyncBadge(); render(); } catch (e) { fail(e); } } }))),
+        el('p', { class: 'small muted', text: 'Anyone with the code can read your synced library and any separate history vault you explicitly enable. Keep it like a password.' }), codeBox);
     }
-    b.append(el('h2', { text: 'Accounts' }), actionRow('BetterYTS account', 'Not needed. Everything works without signing in.', el('span', { class: 'muted', text: 'None' })), actionRow('Google / YouTube', 'Read-only import of your YouTube playlists and likes lives in the Android app and syncs here.', planned('Android app')));
+    b.append(el('h2', { text: 'Listening history sharing' }));
+    const historyPanel = el('div', { class: 'panel' });
+    historyPanel.append(
+      el('p', { class: 'muted', text: 'Optional, separately encrypted sharing of up to 300 recent YouTube plays. Local-file entries and listening statistics stay on this computer. Each device must opt in.' })
+    );
+    if (!st.enabled) {
+      historyPanel.append(
+        el('p', { class: 'muted', text: 'Turn on library Sync first. History sharing uses a separate encrypted vault and remains off by default.' })
+      );
+    } else if (!historySyncState.enabled) {
+      historyPanel.append(
+        el('p', { class: 'muted', text: 'History is local on this computer until you enable sharing. Enabling uploads the current recent YouTube history.' }),
+        el('button', { class: 'primary', text: historySyncing ? 'Enabling…' : 'Enable history sharing on this computer', disabled: historySyncing, onclick: async () => {
+          const yes = await confirmBox('Enable history sharing?', 'Upload this computer’s current recent YouTube listening history to a separate encrypted vault. Local-file tracks and listening statistics are excluded. Turning sharing off later does not erase the uploaded copy.', 'Enable sharing');
+          if (!yes) return;
+          try {
+            await core('historySync.enable');
+            await syncHistoryNow(false);
+            render();
+          } catch (error) { fail(error); }
+        } })
+      );
+    } else {
+      historyPanel.append(
+        el('p', {}, el('b', { text: 'Sharing is on' })),
+        el('p', { class: 'muted', text: 'Last synced ' + (historySyncState.lastSync ? new Date(historySyncState.lastSync).toLocaleString() : 'not yet') }),
+        historySyncState.lastError ? el('p', { class: 'err', text: historySyncState.lastError }) : null,
+        el('div', { class: 'row' },
+          el('button', { class: 'primary', text: historySyncing ? 'Syncing…' : 'Sync history now', disabled: historySyncing, onclick: async () => { await syncHistoryNow(false); render(); } }),
+          el('button', { text: 'Turn off on this computer', disabled: historySyncing, onclick: async () => { try { await core('historySync.disable'); historySyncState = (await core('historySync.status')).state; render(); } catch (error) { fail(error); } } }),
+          el('button', { text: 'Erase shared history copy', disabled: historySyncing, onclick: async () => {
+            const yes = await confirmBox('Erase shared history?', 'Permanently delete the separate history vault. Local history stays on this computer. Other devices must turn sharing off and explicitly enable it again before creating a new shared copy.', 'Erase shared copy');
+            if (!yes) return;
+            try { await core('historySync.erase'); const state = await core('historySync.status'); historySyncState = state.state; render(); }
+            catch (error) { fail(error); }
+          } })
+        ),
+        el('p', { class: 'small muted', text: 'Turning sharing off stops future uploads from this computer but does not erase the server copy. Erasing it is a separate action.' })
+      );
+    }
+    b.append(historyPanel);
+        b.append(el('h2', { text: 'Accounts' }), actionRow('BetterYTS account', 'Not needed. Everything works without signing in.', el('span', { class: 'muted', text: 'None' })), actionRow('Google / YouTube', 'Read-only import of your YouTube playlists and likes lives in the Android app and syncs here.', planned('Android app')));
   },
   integrations(b) { b.append(el('p', { class: 'muted', text: 'Integrations have their own page with each one\'s status and permissions.' }), el('button', { class: 'primary', text: 'Open Integrations', onclick: () => go('integrations') })); },
   notifications(b) {
@@ -1364,7 +1449,11 @@ listen('menu', (e) => {
   if (queue.current && prefs.resumeOnStart !== false) { const r = prefs.resume; load(queue.current.id, false, r && r.id === queue.current.id ? r.pos : 0); }
   applyBehaviour();
   syncState = await core('sync.status').catch(() => ({ enabled: false })); renderSyncBadge();
+  const historyStatus = await core('historySync.status').catch(() => ({ librarySyncEnabled: false, state: { enabled: false } }));
+  historySyncState = historyStatus.state || { enabled: false };
+  historySyncState.librarySyncEnabled = historyStatus.librarySyncEnabled;
   syncNow(true);
+  if (historySyncState.enabled) syncHistoryNow(true);
   go('home');
   setTimeout(() => $('splash').classList.add('gone'), matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1100);
   if (!prefs.onboarded) setTimeout(() => onboarding(0), 1200);
