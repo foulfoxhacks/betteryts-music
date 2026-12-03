@@ -1,19 +1,37 @@
-//! BetterYTS Music desktop: the same Rust core as the Android app, a web UI, YouTube's official
-//! embedded player, and the OS media controls (MPRIS on Linux, the Windows media overlay/taskbar).
+//! BetterYTS Music desktop (Linux, Windows): the same Rust core as the Android app, a web UI,
+//! YouTube's official embedded player, and the desktop around it: a menu bar, a tray icon with
+//! playback controls, OS media controls (MPRIS on Linux, the Windows media overlay/taskbar),
+//! notifications, a remembered window, one instance only, close-to-tray and a mini-player mode.
 //!
 //! The UI is served from http://localhost:<port> rather than the webview's custom scheme: YouTube's
 //! embedded player refuses pages without an http(s) origin and referrer (player error 153).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
 
 const PORT: u16 = 47821;
 
 struct Media(Mutex<Option<MediaControls>>);
+
+/// Desktop behaviour the UI switches (Settings › Desktop).
+struct Behaviour {
+	close_to_tray: AtomicBool,
+	notify: AtomicBool,
+	mini: AtomicBool,
+	last_title: Mutex<String>,
+}
 
 /// The one bridge to the core: `{"ok":…,"data"|"error":…}`, same methods as Android's Core.call.
 /// Runs off the UI thread (some methods hit the network).
@@ -22,23 +40,134 @@ async fn core_call(method: String, args: String) -> String {
 	tauri::async_runtime::spawn_blocking(move || betteryts_core::bridge::dispatch(&method, &args)).await.unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"{e}","code":"ERROR"}}"#))
 }
 
-/// What the OS media panel shows.
+/// What the OS media panel, the tray tooltip and (on a new song) a notification show.
 #[tauri::command]
-fn media_update(state: tauri::State<Media>, title: String, artist: String, art: Option<String>, playing: bool, position: f64, duration: f64) {
-	let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
-	let Some(c) = guard.as_mut() else { return };
-	let _ = c.set_metadata(MediaMetadata {
-		title: Some(&title),
-		artist: Some(&artist),
-		cover_url: art.as_deref(),
-		duration: (duration > 0.0).then(|| std::time::Duration::from_secs_f64(duration)),
-		..Default::default()
-	});
-	let progress = Some(souvlaki::MediaPosition(std::time::Duration::from_secs_f64(position.max(0.0))));
-	let _ = c.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
+fn media_update(app: AppHandle, state: tauri::State<Media>, behaviour: tauri::State<Behaviour>, title: String, artist: String, art: Option<String>, playing: bool, position: f64, duration: f64) {
+	{
+		let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+		if let Some(c) = guard.as_mut() {
+			let _ = c.set_metadata(MediaMetadata {
+				title: Some(&title),
+				artist: Some(&artist),
+				cover_url: art.as_deref(),
+				duration: (duration > 0.0).then(|| std::time::Duration::from_secs_f64(duration)),
+				..Default::default()
+			});
+			let progress = Some(souvlaki::MediaPosition(std::time::Duration::from_secs_f64(position.max(0.0))));
+			let _ = c.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
+		}
+	}
+	if let Some(tray) = app.tray_by_id("main") {
+		let _ = tray.set_tooltip(Some(format!("{title} · {artist}")));
+	}
+	let mut last = behaviour.last_title.lock().unwrap_or_else(|p| p.into_inner());
+	if *last != title && playing {
+		*last = title.clone();
+		let hidden = app.get_webview_window("main").map(|w| !w.is_focused().unwrap_or(false)).unwrap_or(true);
+		if behaviour.notify.load(Ordering::Relaxed) && hidden {
+			let _ = app.notification().builder().title(&title).body(&artist).show();
+		}
+	}
 }
 
-fn media_controls(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> Option<MediaControls> {
+/// Settings › Desktop: close to tray, notifications.
+#[tauri::command]
+fn set_behaviour(behaviour: tauri::State<Behaviour>, close_to_tray: bool, notify: bool) {
+	behaviour.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+	behaviour.notify.store(notify, Ordering::Relaxed);
+}
+
+/// File › Export backup: a native Save dialog. Returns whether a file was written.
+#[tauri::command]
+async fn save_backup(app: AppHandle, name: String, text: String) -> Result<bool, String> {
+	let Some(path) = app.dialog().file().set_file_name(&name).add_filter("BetterYTS backup", &["json"]).blocking_save_file() else { return Ok(false) };
+	let path = path.into_path().map_err(|e| e.to_string())?;
+	std::fs::write(&path, text).map_err(|e| format!("Couldn't save: {e}"))?;
+	Ok(true)
+}
+
+/// File › Import backup: a native Open dialog; returns the file's text (≤ 5 MB) or nothing.
+#[tauri::command]
+async fn open_backup(app: AppHandle) -> Result<Option<String>, String> {
+	let Some(path) = app.dialog().file().add_filter("BetterYTS backup", &["json"]).blocking_pick_file() else { return Ok(None) };
+	let path = path.into_path().map_err(|e| e.to_string())?;
+	if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 5_000_000 {
+		return Err("That file is too big to be a BetterYTS backup".into());
+	}
+	std::fs::read_to_string(&path).map(Some).map_err(|e| format!("Couldn't read it: {e}"))
+}
+
+/// Opens an https link in the default browser (only https, and only the hosts the app links to).
+#[tauri::command]
+fn open_link(app: AppHandle, url: String) -> Result<(), String> {
+	let ok = url.starts_with("https://") && ["yts.foulfoxhacks.dev", "music.youtube.com", "www.youtube.com", "listenbrainz.org", "github.com"].iter().any(|h| url.trim_start_matches("https://").split('/').next() == Some(h));
+	if !ok {
+		return Err("Not an address the app opens".into());
+	}
+	app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Settings › Desktop › Launch at login.
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
+	let a = app.autolaunch();
+	if on { a.enable() } else { a.disable() }.map_err(|e| e.to_string())?;
+	a.is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> bool {
+	app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+/// Global hotkeys (work while another app has focus): Ctrl+Alt+P play/pause, Ctrl+Alt+→/← next/previous.
+/// Not available on every Linux desktop (Wayland compositors don't allow them).
+#[tauri::command]
+fn set_global_hotkeys(app: AppHandle, on: bool) -> Result<(), String> {
+	let gs = app.global_shortcut();
+	let keys = hotkeys();
+	if on {
+		for (k, _) in &keys {
+			if !gs.is_registered(*k) {
+				gs.register(*k).map_err(|e| format!("This desktop doesn't allow global hotkeys ({e})"))?;
+			}
+		}
+	} else {
+		for (k, _) in &keys {
+			let _ = gs.unregister(*k);
+		}
+	}
+	Ok(())
+}
+
+fn hotkeys() -> Vec<(Shortcut, &'static str)> {
+	let m = Some(Modifiers::CONTROL | Modifiers::ALT);
+	vec![(Shortcut::new(m, Code::KeyP), "toggle"), (Shortcut::new(m, Code::ArrowRight), "next"), (Shortcut::new(m, Code::ArrowLeft), "previous")]
+}
+
+/// Mini player: a small always-on-top window (the video stays at least 200×200, per YouTube's terms).
+#[tauri::command]
+fn set_mini(app: AppHandle, behaviour: tauri::State<Behaviour>, on: bool) {
+	behaviour.mini.store(on, Ordering::Relaxed);
+	if let Some(w) = app.get_webview_window("main") {
+		apply_mini(&w, on);
+	}
+	let _ = app.emit("mini", on);
+}
+
+fn apply_mini(w: &WebviewWindow, on: bool) {
+	if on {
+		let _ = w.set_min_size(Some(LogicalSize::new(340.0, 330.0)));
+		let _ = w.set_size(LogicalSize::new(360.0, 360.0));
+		let _ = w.set_always_on_top(true);
+	} else {
+		let _ = w.set_always_on_top(false);
+		let _ = w.set_min_size(Some(LogicalSize::new(820.0, 560.0)));
+		let _ = w.set_size(LogicalSize::new(1200.0, 780.0));
+	}
+}
+
+fn media_controls(app: &AppHandle, window: &WebviewWindow) -> Option<MediaControls> {
 	#[cfg(target_os = "windows")]
 	let hwnd = window.hwnd().ok().map(|h| h.0 as *mut std::ffi::c_void);
 	#[cfg(not(target_os = "windows"))]
@@ -66,22 +195,155 @@ fn media_controls(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> Opti
 	Some(controls)
 }
 
+fn show(app: &AppHandle) {
+	if let Some(w) = app.get_webview_window("main") {
+		let _ = w.unminimize();
+		let _ = w.show();
+		let _ = w.set_focus();
+	}
+}
+
+/// The menu bar. Item IDs are sent to the page as "menu" events, except the ones handled here.
+fn menu_bar(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+	let file = SubmenuBuilder::new(app, "File")
+		.item(&MenuItemBuilder::with_id("import-backup", "Import backup…").build(app)?)
+		.item(&MenuItemBuilder::with_id("export-backup", "Export backup…").build(app)?)
+		.separator()
+		.item(&MenuItemBuilder::with_id("settings", "Settings").accelerator("CmdOrCtrl+,").build(app)?)
+		.separator()
+		.item(&MenuItemBuilder::with_id("quit", "Quit").accelerator("CmdOrCtrl+Q").build(app)?)
+		.build()?;
+	let playback = SubmenuBuilder::new(app, "Playback")
+		.item(&MenuItemBuilder::with_id("toggle", "Play / Pause").accelerator("CmdOrCtrl+P").build(app)?)
+		.item(&MenuItemBuilder::with_id("next", "Next").accelerator("CmdOrCtrl+Right").build(app)?)
+		.item(&MenuItemBuilder::with_id("previous", "Previous").accelerator("CmdOrCtrl+Left").build(app)?)
+		.separator()
+		.item(&MenuItemBuilder::with_id("shuffle", "Shuffle").accelerator("CmdOrCtrl+S").build(app)?)
+		.item(&MenuItemBuilder::with_id("repeat", "Repeat").accelerator("CmdOrCtrl+R").build(app)?)
+		.item(&MenuItemBuilder::with_id("radio", "Start radio from this song").build(app)?)
+		.separator()
+		.item(&MenuItemBuilder::with_id("vol-up", "Volume up").accelerator("CmdOrCtrl+Up").build(app)?)
+		.item(&MenuItemBuilder::with_id("vol-down", "Volume down").accelerator("CmdOrCtrl+Down").build(app)?)
+		.item(&MenuItemBuilder::with_id("like", "Like").accelerator("CmdOrCtrl+L").build(app)?)
+		.build()?;
+	let view = SubmenuBuilder::new(app, "View")
+		.item(&MenuItemBuilder::with_id("go:home", "Home").accelerator("CmdOrCtrl+1").build(app)?)
+		.item(&MenuItemBuilder::with_id("go:search", "Search").accelerator("CmdOrCtrl+F").build(app)?)
+		.item(&MenuItemBuilder::with_id("go:library", "Library").accelerator("CmdOrCtrl+2").build(app)?)
+		.item(&MenuItemBuilder::with_id("go:stations", "Stations").accelerator("CmdOrCtrl+3").build(app)?)
+		.item(&MenuItemBuilder::with_id("go:insights", "Insights").accelerator("CmdOrCtrl+4").build(app)?)
+		.item(&MenuItemBuilder::with_id("go:link", "Link devices").accelerator("CmdOrCtrl+5").build(app)?)
+		.separator()
+		.item(&CheckMenuItemBuilder::with_id("mini", "Mini player").accelerator("CmdOrCtrl+M").build(app)?)
+		.item(&MenuItemBuilder::with_id("lyrics", "Lyrics").accelerator("CmdOrCtrl+Y").build(app)?)
+		.item(&MenuItemBuilder::with_id("compact", "Compact sidebar").build(app)?)
+		.separator()
+		.item(&PredefinedMenuItem::fullscreen(app, None)?)
+		.build()?;
+	let help = SubmenuBuilder::new(app, "Help")
+		.item(&MenuItemBuilder::with_id("go:diagnostics", "Diagnostics").build(app)?)
+		.item(&MenuItemBuilder::with_id("website", "BetterYTS website").build(app)?)
+		.item(&MenuItemBuilder::with_id("about", "About BetterYTS Music").build(app)?)
+		.build()?;
+	MenuBuilder::new(app).items(&[&file, &playback, &view, &help]).build()
+}
+
+fn tray(app: &AppHandle) -> tauri::Result<()> {
+	let menu = MenuBuilder::new(app)
+		.item(&MenuItemBuilder::with_id("toggle", "Play / Pause").build(app)?)
+		.item(&MenuItemBuilder::with_id("next", "Next").build(app)?)
+		.item(&MenuItemBuilder::with_id("previous", "Previous").build(app)?)
+		.separator()
+		.item(&MenuItemBuilder::with_id("show", "Show BetterYTS Music").build(app)?)
+		.item(&MenuItemBuilder::with_id("quit", "Quit").build(app)?)
+		.build()?;
+	let mut builder = TrayIconBuilder::with_id("main").tooltip("BetterYTS Music").menu(&menu).show_menu_on_left_click(false).on_tray_icon_event(|tray, e| {
+		if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+			show(tray.app_handle());
+		}
+	});
+	if let Some(icon) = app.default_window_icon() {
+		builder = builder.icon(icon.clone());
+	}
+	builder.build(app)?;
+	Ok(())
+}
+
+fn on_menu(app: &AppHandle, id: &str) {
+	match id {
+		"quit" => app.exit(0),
+		"show" => show(app),
+		"website" => {
+			let _ = app.opener().open_url("https://yts.foulfoxhacks.dev", None::<&str>);
+		}
+		"mini" => {
+			let behaviour = app.state::<Behaviour>();
+			let on = !behaviour.mini.load(Ordering::Relaxed);
+			behaviour.mini.store(on, Ordering::Relaxed);
+			if let Some(w) = app.get_webview_window("main") {
+				apply_mini(&w, on);
+			}
+			let _ = app.emit("mini", on);
+		}
+		other => {
+			if other == "settings" || other.starts_with("go:") || other == "lyrics" {
+				show(app);
+			}
+			let _ = app.emit("menu", other);
+		}
+	}
+}
+
 fn main() {
 	tauri::Builder::default()
+		// A second launch focuses the running window instead (the UI's port is fixed).
+		.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show(app)))
+		.plugin(tauri_plugin_window_state::Builder::default().build())
+		.plugin(tauri_plugin_notification::init())
+		.plugin(tauri_plugin_dialog::init())
+		.plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+		.plugin(
+			tauri_plugin_global_shortcut::Builder::new()
+				.with_handler(|app, shortcut, event| {
+					if event.state() == ShortcutState::Pressed {
+						if let Some((_, action)) = hotkeys().into_iter().find(|(k, _)| k == shortcut) {
+							let _ = app.emit("media-control", action);
+						}
+					}
+				})
+				.build(),
+		)
+		.plugin(tauri_plugin_opener::init())
 		.plugin(tauri_plugin_localhost::Builder::new(PORT).build())
 		.manage(Media(Mutex::new(None)))
-		.invoke_handler(tauri::generate_handler![core_call, media_update])
+		.manage(Behaviour { close_to_tray: AtomicBool::new(false), notify: AtomicBool::new(true), mini: AtomicBool::new(false), last_title: Mutex::new(String::new()) })
+		.invoke_handler(tauri::generate_handler![core_call, media_update, set_behaviour, set_mini, save_backup, open_backup, open_link, set_autostart, get_autostart, set_global_hotkeys])
+		.on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
 		.setup(|app| {
 			let dir = app.path().app_data_dir()?;
 			std::fs::create_dir_all(&dir)?;
 			let init = serde_json::json!({ "dataDir": dir.to_string_lossy(), "region": "" }).to_string();
 			betteryts_core::bridge::dispatch("init", &init);
 			let url = format!("http://localhost:{PORT}").parse().expect("valid url");
+			let menu = menu_bar(app.handle())?;
 			let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
 				.title("BetterYTS Music")
 				.inner_size(1200.0, 780.0)
-				.min_inner_size(720.0, 520.0)
+				.min_inner_size(820.0, 560.0)
+				.menu(menu)
 				.build()?;
+			let handle = app.handle().clone();
+			window.on_window_event(move |e| {
+				if let WindowEvent::CloseRequested { api, .. } = e {
+					if handle.state::<Behaviour>().close_to_tray.load(Ordering::Relaxed) {
+						api.prevent_close();
+						if let Some(w) = handle.get_webview_window("main") {
+							let _ = w.hide();
+						}
+					}
+				}
+			});
+			tray(app.handle())?;
 			let controls = media_controls(app.handle(), &window);
 			*app.state::<Media>().0.lock().unwrap_or_else(|p| p.into_inner()) = controls;
 			Ok(())
