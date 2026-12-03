@@ -193,6 +193,7 @@ fun SyncCard(vm: AppViewModel) {
     var leaving by remember { mutableStateOf(false) }
     var enablingHistory by remember { mutableStateOf(false) }
     var erasingHistory by remember { mutableStateOf(false) }
+    var resettingHistory by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshSync() }
     val s = vm.syncStatus
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -246,6 +247,9 @@ fun SyncCard(vm: AppViewModel) {
             val last = if (history.lastSync == 0L) "not yet" else java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(history.lastSync))
             Text("Sharing on · last synced $last", color = Brand.Paper, fontWeight = FontWeight.Bold)
             history.lastError?.let { Text(it, color = Brand.Ember, fontSize = 12.sp) }
+            if (vm.historySyncNeedsReset) {
+                BrandButton("Start a new shared history vault", { resettingHistory = true }, enabled = !vm.historySyncBusy, primary = true)
+            }
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item { BrandButton(if (vm.historySyncBusy) "Syncing…" else "Sync history now", { vm.syncHistoryNow() }, primary = true, enabled = !vm.historySyncBusy, icon = AppIcons.Refresh) }
                 item { BrandButton("Turn off here", { vm.disableHistorySync() }, enabled = !vm.historySyncBusy) }
@@ -264,12 +268,22 @@ fun SyncCard(vm: AppViewModel) {
             dismissButton = { TextButton(onClick = { enablingHistory = false }) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
         )
     }
+    if (resettingHistory) {
+        AlertDialog(
+            onDismissRequest = { resettingHistory = false },
+            containerColor = Brand.Raised,
+            title = { Text("Start a new shared history vault?", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
+            text = { Text("The previous shared copy is missing or was erased. This clears only this phone's old history-sync baseline and uploads its current recent YouTube history to a fresh encrypted vault. Your local history and local-file plays stay on this phone. Other devices with the same warning must also reset after you decide which copy to keep.", color = Brand.Paper) },
+            confirmButton = { TextButton(onClick = { resettingHistory = false; vm.resetHistorySync() }) { Text("Start new vault", style = ButtonTextStyle, color = Brand.Gold) } },
+            dismissButton = { TextButton(onClick = { resettingHistory = false }) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
+        )
+    }
     if (erasingHistory) {
         AlertDialog(
             onDismissRequest = { erasingHistory = false },
             containerColor = Brand.Raised,
             title = { Text("Erase shared history?", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
-            text = { Text("Permanently delete the separate encrypted history copy. This phone's local history stays. Other devices must turn sharing off and explicitly enable it again before creating a new shared copy.", color = Brand.Paper) },
+            text = { Text("Permanently delete the separate encrypted history copy. This phone's local history stays. Other devices with a missing-vault warning must explicitly start a new shared vault after you decide which history copy to keep.", color = Brand.Paper) },
             confirmButton = { TextButton(onClick = { erasingHistory = false; vm.eraseHistorySync() }) { Text("Erase shared copy", style = ButtonTextStyle, color = Brand.Ember) } },
             dismissButton = { TextButton(onClick = { erasingHistory = false }) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
         )
