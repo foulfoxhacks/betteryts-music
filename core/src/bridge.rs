@@ -914,8 +914,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		// ---- Encrypted library sync (sync.rs): app ↔ desktop ↔ website ----
 		"sync.status" => with_state(|s| Ok(json!({
 			"enabled": s.sync.state.code.is_some(), "lastSync": s.sync.state.last_sync,
-			"version": s.sync.state.version, "items": s.sync.state.snapshot.len(),
-			"lastError": s.sync.state.last_error
+			"version": s.sync.state.version, "items": s.sync.state.snapshot.len()
 		}))),
 		"sync.code" => with_state(|s| Ok(json!(s.sync.state.code))),
 		"sync.create" | "sync.join" => {
@@ -1114,10 +1113,6 @@ mod tests {
 		assert_eq!((set["data"]["enabled"].as_bool(), set["data"]["code"].as_str()), (Some(true), Some(code.as_str())));
 		call("init", json!({ "dataDir": dir.to_string_lossy() }));
 		assert_eq!(call("sync.get", json!({}))["data"]["code"], code, "the code survives a restart");
-		with_state(|s| { s.sync.state.last_error = Some("Sync paused for a test".into()); s.sync.save()?; Ok(()) }).unwrap();
-		assert_eq!(call("sync.status", json!({}))["data"]["lastError"], "Sync paused for a test");
-		call("init", json!({ "dataDir": dir.to_string_lossy() }));
-		assert_eq!(call("sync.status", json!({}))["data"]["lastError"], "Sync paused for a test", "error is visible after restart");
 		assert_eq!(call("sync.off", json!({}))["data"]["removed"], true);
 		assert_eq!(call("sync.get", json!({}))["data"]["enabled"], false);
 		let restored = call("queue.restoreSnapshot", json!({

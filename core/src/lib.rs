@@ -31,6 +31,7 @@ pub mod stations;
 pub mod qr;
 pub mod backup;
 pub mod sync;
+pub mod history_sync;
 pub mod inworld;
 pub mod spotify_account;
 #[cfg(test)]
