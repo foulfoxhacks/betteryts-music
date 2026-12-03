@@ -30,6 +30,9 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+// History sync and erase share one operation lock. Without it, an initial PUT could race a
+// DELETE that sees a not-yet-created vault and recreate it after the erase action returns.
+static HISTORY_SYNC_OPERATION: Mutex<()> = Mutex::new(());
 /// The app's data folder (from `init`), for files outside the State such as the link identity.
 static DATA_DIR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -960,6 +963,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			Ok(s.history_sync.state.view())
 		}),
 		"historySync.now" => {
+			let _operation = HISTORY_SYNC_OPERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 			let (api, mut history_state, local_entries, before_library) = with_state(|s| {
 				if !s.history_sync.state.enabled {
 					return Err(CoreError::invalid("Listening-history sharing is turned off on this device"));
@@ -1065,6 +1069,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			})
 		}
 		"historySync.erase" => {
+			let _operation = HISTORY_SYNC_OPERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 			let (api, mut history_state) = with_state(|s| Ok((s.api.clone(), s.history_sync.state.clone())))?;
 			let state_before = history_state.clone();
 			crate::history_sync::erase(&api, &mut history_state).map_err(CoreError::from)?;
