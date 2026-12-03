@@ -359,12 +359,24 @@ private fun Stat(value: String, label: String, modifier: Modifier) {
     }
 }
 
+/** A small bar chart; the tallest bar is gold. */
+@Composable
+private fun Bars(values: List<Int>) {
+    val max = (values.maxOrNull() ?: 0).coerceAtLeast(1)
+    Row(Modifier.fillMaxWidth().height(64.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
+        values.forEach { n ->
+            Box(Modifier.weight(1f).fillMaxHeight(fraction = (0.04f + 0.96f * n / max).coerceIn(0.04f, 1f)).clip(RoundedCornerShape(3.dp)).background(if (n == max) Brand.Gold else Brand.Gold.copy(alpha = 0.35f)))
+        }
+    }
+}
+
 @Composable
 private fun InsightsBody(vm: AppViewModel, i: Insights) {
     var confirmClear by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Worked out on this phone from what you play. Never uploaded, and not part of backups.", color = Brand.Muted, fontSize = 12.sp)
-        if (i.totalPlays == 0L) {
+        Text("Worked out on this phone from what you play. BetterYTS never uploads them, and they're not in BetterYTS backups (Android's own device backup may include app data).", color = Brand.Muted, fontSize = 12.sp)
+        SwitchRow("Record listening stats", if (vm.statsSwitchedOff) "Off: plays, time and skips aren't counted. History still works." else "Plays, listening time and skips are counted here.", !vm.statsSwitchedOff) { vm.setStatsOff(!it) }
+        if (i.totalPlays == 0L && i.minutes == 0L && i.skips == 0L) {
             EmptyNote("No stats yet", "Play some songs and your listening shows up here: top artists, minutes, streaks and when you listen.")
             return@Column
         }
@@ -373,18 +385,36 @@ private fun InsightsBody(vm: AppViewModel, i: Insights) {
             Stat("${i.totalPlays}", "plays", Modifier.weight(1f))
             Stat("${i.distinctArtists}", "artists", Modifier.weight(1f))
         }
+        // Listening time by period (local days; time counts from when this version started recording it).
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Stat("${i.minutesToday}", "min today", Modifier.weight(1f))
+            Stat("${i.minutesWeek}", "min · 7 days", Modifier.weight(1f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Stat("${i.minutesMonth}", "min · 30 days", Modifier.weight(1f))
+            Stat("${i.minutesYear}", "min · 365 days", Modifier.weight(1f))
+        }
+        if (i.last30.any { it > 0 }) {
+            Text("Minutes per day, last 30 days", color = Brand.Paper, fontWeight = FontWeight.Bold)
+            Bars(i.last30.map { it.toInt() })
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                listOf("30 days ago", "today").forEach { Text(it, color = Brand.Muted, fontSize = 10.sp) }
+            }
+        }
+        if (i.year.minutes > 0 || i.year.plays > 0) {
+            Column(Modifier.fillMaxWidth().card().padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("${i.year.year} so far", color = Brand.Gold, fontWeight = FontWeight.Black, fontSize = 18.sp)
+                Text("${i.year.minutes} minutes · ${i.year.plays} plays · ${i.year.daysActive} days with music", color = Brand.Paper, fontSize = 14.sp)
+                i.year.busiestMonth?.let { m -> Text("Busiest month: ${java.time.Month.of(m).getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.getDefault())}", color = Brand.Muted, fontSize = 13.sp) }
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Stat("${i.currentStreak} day${if (i.currentStreak == 1) "" else "s"}", "current streak", Modifier.weight(1f))
             Stat("${i.longestStreak} day${if (i.longestStreak == 1) "" else "s"}", "longest streak", Modifier.weight(1f))
         }
         i.listener?.let { Text(it + (i.peakHour?.let { h -> " · most plays around ${"%02d".format(h)}:00" } ?: ""), color = Brand.Paper, fontWeight = FontWeight.Bold) }
         // Plays by hour of the day.
-        val max = (i.hours.maxOrNull() ?: 0).coerceAtLeast(1)
-        Row(Modifier.fillMaxWidth().height(64.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
-            i.hours.forEach { n ->
-                Box(Modifier.weight(1f).fillMaxHeight(fraction = (0.04f + 0.96f * n / max).coerceIn(0.04f, 1f)).clip(RoundedCornerShape(3.dp)).background(if (n == max) Brand.Gold else Brand.Gold.copy(alpha = 0.35f)))
-            }
-        }
+        Bars(i.hours)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             listOf("0", "6", "12", "18", "23").forEach { Text(it, color = Brand.Muted, fontSize = 10.sp) }
         }
@@ -398,7 +428,14 @@ private fun InsightsBody(vm: AppViewModel, i: Insights) {
         val tracks = i.topTracks.map { it.track }
         i.topTracks.forEachIndexed { n, t -> TrackRow(vm, t.track, onClick = { vm.playTracks(tracks, n) }, leading = "${t.plays}×") }
     }
-    if (i.totalPlays > 0L) {
+    if (i.skips > 0L) {
+        Text("${i.skips} skip${if (i.skips == 1L) "" else "s"} in all" + if (i.mostSkipped.isNotEmpty()) " · skipped most:" else "", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = Brand.Paper, fontWeight = FontWeight.Bold)
+    }
+    if (i.mostSkipped.isNotEmpty()) {
+        val tracks = i.mostSkipped.map { it.track }
+        i.mostSkipped.forEachIndexed { n, t -> TrackRow(vm, t.track, onClick = { vm.playTracks(tracks, n) }, leading = "${t.plays}×") }
+    }
+    if (i.totalPlays > 0L || i.minutes > 0L || i.skips > 0L) {
         BrandButton("Clear listening stats", { confirmClear = true }, Modifier.padding(16.dp), icon = AppIcons.Delete)
     }
     if (confirmClear) {

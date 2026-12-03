@@ -88,8 +88,6 @@ struct Candidate {
 }
 
 fn pool(lib: &Library, source: Source) -> Vec<Candidate> {
-	let stats: HashMap<&str, (u32, u64)> = lib.stats.iter().map(|s| (s.track.id.as_str(), (s.count, s.last_played))).collect();
-	let heard_at: HashMap<&str, u64> = lib.history.iter().map(|h| (h.track.id.as_str(), h.played_at)).collect();
 	let favorites = || lib.favorites.iter();
 	let history = || lib.history.iter().map(|h| &h.track);
 	let playlists = || lib.playlists.iter().flat_map(|p| p.tracks.iter());
@@ -104,6 +102,13 @@ fn pool(lib: &Library, source: Source) -> Vec<Candidate> {
 		}
 		Source::All => favorites().chain(history()).chain(playlists()).chain(lib.stats.iter().map(|s| &s.track)).collect(),
 	};
+	candidates(lib, tracks)
+}
+
+/// Tracks with their plays and last play, deduplicated, in the given order.
+fn candidates<'a>(lib: &Library, tracks: impl IntoIterator<Item = &'a Track>) -> Vec<Candidate> {
+	let stats: HashMap<&str, (u32, u64)> = lib.stats.iter().map(|s| (s.track.id.as_str(), (s.count, s.last_played))).collect();
+	let heard_at: HashMap<&str, u64> = lib.history.iter().map(|h| (h.track.id.as_str(), h.played_at)).collect();
 	let mut seen = HashSet::new();
 	tracks
 		.into_iter()
@@ -146,7 +151,20 @@ pub fn evaluate(lib: &Library, rule: &Rule, now: u64) -> Vec<Track> {
 				&& !(rule.exclude_device && c.track.id.starts_with("local:"))
 		})
 		.collect();
-	match rule.sort {
+	sort_candidates(&mut c, rule.sort);
+	c.into_iter().take(rule.limit as usize).map(|c| c.track).collect()
+}
+
+/// Sorts any list of songs (Library › Songs) by plays, last play, title, artist or length,
+/// using the play statistics that stay in the core. Repeats are dropped.
+pub fn sort_tracks(lib: &Library, tracks: &[Track], sort: Sort) -> Vec<Track> {
+	let mut c = candidates(lib, tracks);
+	sort_candidates(&mut c, sort);
+	c.into_iter().map(|c| c.track).collect()
+}
+
+fn sort_candidates(c: &mut [Candidate], sort: Sort) {
+	match sort {
 		Sort::Natural => c.sort_by_key(|c| c.order),
 		Sort::RecentlyPlayed => c.sort_by(|a, b| b.last_played.cmp(&a.last_played).then(a.order.cmp(&b.order))),
 		Sort::MostPlayed => c.sort_by(|a, b| b.plays.cmp(&a.plays).then(b.last_played.cmp(&a.last_played))),
@@ -156,7 +174,6 @@ pub fn evaluate(lib: &Library, rule: &Rule, now: u64) -> Vec<Track> {
 		Sort::Shortest => c.sort_by_key(|c| c.track.duration_seconds.unwrap_or(u32::MAX)),
 		Sort::Longest => c.sort_by(|a, b| b.track.duration_seconds.unwrap_or(0).cmp(&a.track.duration_seconds.unwrap_or(0))),
 	}
-	c.into_iter().take(rule.limit as usize).map(|c| c.track).collect()
 }
 
 /// The smart playlists every library has.
@@ -289,6 +306,57 @@ pub struct Insights {
 	pub longest_streak: u32,
 	pub days_active: usize,
 	pub since: Option<u64>,
+	/// Minutes listened today and over the last 7, 30 and 365 days (local days).
+	pub minutes_today: u64,
+	pub minutes_week: u64,
+	pub minutes_month: u64,
+	pub minutes_year: u64,
+	/// Minutes per day for the last 30 days, oldest first, ending today.
+	pub last30: Vec<u64>,
+	pub skips: u64,
+	/// Songs skipped most (`plays` holds the skip count).
+	pub most_skipped: Vec<TopTrack>,
+	pub year: YearSummary,
+	pub stats_off: bool,
+}
+
+/// This calendar year so far.
+#[derive(Serialize, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct YearSummary {
+	pub year: i32,
+	pub minutes: u64,
+	pub plays: u64,
+	pub days_active: usize,
+	/// 1–12, the month with the most listening time.
+	pub busiest_month: Option<u32>,
+}
+
+/// (year, month 1–12) of a day counted from 1970-01-01 (Howard Hinnant's civil-from-days).
+pub fn civil(days: u32) -> (i32, u32) {
+	let z = days as i64 + 719_468;
+	let era = z.div_euclid(146_097);
+	let doe = z - era * 146_097;
+	let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	let mp = (5 * doy + 2) / 153;
+	let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+	((yoe + era * 400 + i64::from(month <= 2)) as i32, month)
+}
+
+fn year_summary(lib: &Library, today: u32) -> YearSummary {
+	let (year, _) = civil(today);
+	let mut months = [0u64; 12];
+	let mut sum = YearSummary { year, ..Default::default() };
+	for d in lib.listening.daily.iter().filter(|d| civil(d.day).0 == year) {
+		months[civil(d.day).1 as usize - 1] += d.seconds;
+		sum.minutes += d.seconds;
+		sum.plays += d.plays as u64;
+		sum.days_active += usize::from(d.seconds > 0 || d.plays > 0);
+	}
+	sum.minutes /= 60;
+	sum.busiest_month = (0..12).filter(|&m| months[m] > 0).max_by_key(|&m| (months[m], std::cmp::Reverse(m))).map(|m| m as u32 + 1);
+	sum
 }
 
 /// Consecutive days ending today (or yesterday, so a streak doesn't vanish before you've listened
@@ -329,7 +397,23 @@ pub fn insights(lib: &Library, today: u32) -> Insights {
 	let total_hours: u64 = h.iter().map(|&x| x as u64).sum();
 	let listener = parts.iter().max_by_key(|(_, n)| *n).filter(|_| total_hours >= 10).map(|(name, _)| name.to_string());
 	let (current_streak, longest_streak) = streaks(&lib.listening.days, today);
+	let minutes_since = |days: u32| lib.listening.daily.iter().filter(|d| d.day <= today && d.day + days > today).map(|d| d.seconds).sum::<u64>() / 60;
+	let last30 = (0..30u32)
+		.rev()
+		.map(|back| today.checked_sub(back).and_then(|day| lib.listening.daily.iter().find(|d| d.day == day)).map_or(0, |d| d.seconds / 60))
+		.collect();
+	let mut skipped: Vec<_> = lib.stats.iter().filter(|s| s.skips > 0).collect();
+	skipped.sort_by(|a, b| b.skips.cmp(&a.skips).then(b.last_played.cmp(&a.last_played)));
 	Insights {
+		minutes_today: minutes_since(1),
+		minutes_week: minutes_since(7),
+		minutes_month: minutes_since(30),
+		minutes_year: minutes_since(365),
+		last30,
+		skips: lib.listening.skips,
+		most_skipped: skipped.iter().take(5).map(|s| TopTrack { track: s.track.clone(), plays: s.skips }).collect(),
+		year: year_summary(lib, today),
+		stats_off: lib.stats_off,
 		total_plays: lib.stats.iter().map(|s| s.count as u64).sum(),
 		distinct_tracks: lib.stats.len(),
 		distinct_artists,
@@ -392,6 +476,20 @@ mod tests {
 	}
 
 	#[test]
+	fn sorting_any_list_by_plays() {
+		let l = lib();
+		let list: Vec<Track> = l.favorites.iter().rev().cloned().chain(l.favorites.first().cloned()).collect();
+		let natural = sort_tracks(&l, &list, Sort::Natural);
+		assert_eq!(natural.len(), l.favorites.len(), "repeats are dropped");
+		assert_eq!(natural[0].id, list[0].id, "natural keeps the given order");
+		let most = sort_tracks(&l, &list, Sort::MostPlayed);
+		let plays = |t: &Track| l.plays_of(&t.id);
+		assert!(most.windows(2).all(|w| plays(&w[0]) >= plays(&w[1])));
+		let titles = sort_tracks(&l, &list, Sort::Title);
+		assert!(titles.windows(2).all(|w| w[0].title.to_lowercase() <= w[1].title.to_lowercase()));
+	}
+
+	#[test]
 	fn user_rules_and_clamping() {
 		let mut l = lib();
 		let rule = Rule { artist: Some("  a ".into()), sort: Sort::Longest, limit: 9999, ..Default::default() };
@@ -418,8 +516,8 @@ mod tests {
 		assert_eq!(streaks(&[1, 2, 3, 7, 8], 8), (2, 3));
 		assert_eq!(streaks(&[1, 2, 3], 10), (0, 3), "broken streak");
 		let mut l = lib();
-		l.add_listened("fav-short", 600);
-		l.add_listened("fav-short", 999_999);
+		l.add_listened("fav-short", 600, None);
+		l.add_listened("fav-short", 999_999, None);
 		let i = insights(&l, 100);
 		assert_eq!((i.total_plays, i.distinct_tracks, i.distinct_artists), (7, 2, 2));
 		assert_eq!(i.minutes, (600 + 6 * 3600) / 60, "one report is capped at 6 hours");
@@ -428,5 +526,30 @@ mod tests {
 		assert_eq!(i.peak_hour, Some(23));
 		assert_eq!(i.listener, None, "needs a few plays first");
 		assert_eq!((i.current_streak, i.longest_streak, i.days_active), (1, 1, 2));
+	}
+
+	#[test]
+	fn listening_time_by_period_year_and_skips() {
+		assert_eq!(civil(0), (1970, 1));
+		assert_eq!(civil(19_783), (2024, 3), "2024-03-01");
+		assert_eq!(civil(19_782), (2024, 2), "leap day 2024-02-29");
+		assert_eq!(civil(20_788), (2026, 12), "2026-12-01");
+		let mut l = Library::default();
+		let today = 20_788; // 2026-12-01
+		l.record_play(&t("a", "A", 100), 1, Some(9), Some(today));
+		l.add_listened("a", 600, Some(today));
+		l.add_listened("a", 1200, Some(today - 3));
+		l.add_listened("a", 3000, Some(today - 20));
+		l.add_listened("a", 6000, Some(today - 400));
+		l.record_skip("a", Some(today));
+		l.record_skip("a", Some(today));
+		let i = insights(&l, today);
+		assert_eq!((i.minutes_today, i.minutes_week, i.minutes_month, i.minutes_year), (10, 30, 80, 80));
+		assert_eq!(i.last30.len(), 30);
+		assert_eq!((i.last30[29], i.last30[26], i.last30[9], i.last30[0]), (10, 20, 50, 0));
+		assert_eq!((i.skips, i.most_skipped[0].plays), (2, 2));
+		// 2026: Nov 11 (50 min) and Nov 28 (20 min) and Dec 1 (10 min); 400 days back is 2025.
+		assert_eq!(i.year, YearSummary { year: 2026, minutes: 80, plays: 1, days_active: 3, busiest_month: Some(11) });
+		assert!(!i.stats_off);
 	}
 }

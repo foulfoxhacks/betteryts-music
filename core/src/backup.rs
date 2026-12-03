@@ -309,7 +309,6 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 		}
 		store.lib.favorites.clear();
 		store.lib.followed.clear();
-		store.lib.history.clear();
 		store.lib.disliked = list(lib, "disliked").iter().filter_map(track).collect();
 	}
 	if mode == Mode::Replace {
@@ -341,17 +340,19 @@ pub fn import_with(text: &str, store: &mut Store, settings: &mut Settings, mode:
 			sum.playlists_added += 1;
 		}
 	}
-	for h in list(lib, "history").iter().take(300) {
-		if let Some(t) = track(h) {
-			if !store.lib.history.iter().any(|e| e.track.id == t.id) {
-				let at = h.get("at").and_then(Value::as_u64).unwrap_or(0);
-				store.lib.history.push(HistoryEntry { track: t, played_at: at });
-				sum.history_added += 1;
+	if mode != Mode::Sync {
+		for h in list(lib, "history").iter().take(300) {
+			if let Some(t) = track(h) {
+				if !store.lib.history.iter().any(|e| e.track.id == t.id) {
+					let at = h.get("at").and_then(Value::as_u64).unwrap_or(0);
+					store.lib.history.push(HistoryEntry { track: t, played_at: at });
+					sum.history_added += 1;
+				}
 			}
 		}
+		store.lib.history.sort_by(|a, b| b.played_at.cmp(&a.played_at));
+		store.lib.history.truncate(300);
 	}
-	store.lib.history.sort_by(|a, b| b.played_at.cmp(&a.played_at));
-	store.lib.history.truncate(300);
 
 	if let Some(s) = v.get("settings").filter(|s| s.is_object()) {
 		let split = |key: &str| -> Vec<String> { s.get(key).and_then(Value::as_str).unwrap_or("").split([',', '\n']).map(String::from).collect() };

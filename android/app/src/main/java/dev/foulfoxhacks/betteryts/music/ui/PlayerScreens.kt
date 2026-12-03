@@ -9,6 +9,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -36,7 +40,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.IntState
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,6 +55,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -58,6 +66,7 @@ import dev.foulfoxhacks.betteryts.music.core.Track
 import dev.foulfoxhacks.betteryts.music.player.PlayerController
 import dev.foulfoxhacks.betteryts.music.ui.theme.Brand
 import dev.foulfoxhacks.betteryts.music.ui.theme.LabelStyle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 fun formatTime(seconds: Float): String {
@@ -113,7 +122,7 @@ fun MiniPlayer(vm: AppViewModel, player: PlayerController, track: Track, height:
         Row(Modifier.fillMaxWidth().height(height - 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.width(videoWidth))
             Column(Modifier.weight(1f).fillMaxHeight().clickable { vm.playerExpanded = true }.padding(horizontal = 12.dp), verticalArrangement = Arrangement.Center) {
-                Text(track.title, color = Brand.Paper, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(vm.titleOf(track), color = Brand.Paper, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(track.artist, color = Brand.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             IconButton(onClick = vm::togglePlay) {
@@ -138,6 +147,7 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
     val tabs = PlayerTab.entries.filter { it != PlayerTab.Lyrics || vm.pluginOn("lyrics") }
     if (tab !in tabs) tab = PlayerTab.UpNext
     val list = rememberLazyListState()
+    val lyricLine = remember(track.id) { mutableIntStateOf(-1) }
 
     Box(Modifier.fillMaxSize().background(Brand.Ink)) {
         // Blurred artwork + the theme's glow behind everything.
@@ -149,9 +159,14 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
             PlayerTopBar(vm, track)
             Spacer(Modifier.height(videoHeight))
 
-            if (tab == PlayerTab.Lyrics) LyricsAutoScroll(vm, player, track, list)
+            if (tab == PlayerTab.Lyrics) LyricsAutoScroll(vm, player, track, list, lyricLine)
             LazyColumn(state = list, modifier = Modifier.weight(1f), contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
-                item { TitleRow(vm, track) }
+                item {
+                    Column {
+                        SongVideoSwitch(vm, track)
+                        TitleRow(vm, track)
+                    }
+                }
                 item { SeekBar(vm, player, track) }
                 item { Controls(vm, player) }
                 item {
@@ -161,7 +176,7 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
                 }
                 when (tab) {
                     PlayerTab.UpNext -> if (vm.room != null) roomPanel(vm) else upNext(vm, q)
-                    PlayerTab.Lyrics -> lyricsItems(vm, player, track)
+                    PlayerTab.Lyrics -> lyricsItems(vm, track, lyricLine)
                     PlayerTab.Related -> related(vm, track)
                 }
                 item(key = "plugin-panels") { PluginPanels(vm) }
@@ -176,6 +191,49 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
                 }
             }
         }
+    }
+}
+
+/** Up next › Previous queues: queues you replaced or cleared, newest first. */
+@Composable
+fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxhacks.betteryts.music.core.SavedQueue>>) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { vm.closePreviousQueues() },
+        containerColor = Brand.Raised,
+        title = { Text("Previous queues", color = Brand.Paper, fontWeight = FontWeight.Bold) },
+        text = {
+            when (state) {
+                Load.Loading -> Loading()
+                is Load.Failed -> ErrorBox(state.message) { vm.openPreviousQueues() }
+                is Load.Ready -> if (state.value.isEmpty()) {
+                    Text("Queues you replace or clear show up here, so you can go back to them.", color = Brand.Muted, fontSize = 14.sp)
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        itemsIndexed(state.value) { i, sq ->
+                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { vm.restorePreviousQueue(i, sq) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                RemoteImage(sq.current?.art, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
+                                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                    Text(sq.current?.title ?: "Queue", color = Brand.Paper, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val ago = android.text.format.DateUtils.getRelativeTimeSpanString(sq.savedAt, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS)
+                                    Text("${sq.count} song${if (sq.count == 1) "" else "s"} · $ago", color = Brand.Muted, fontSize = 12.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = { vm.closePreviousQueues() }) { Text("Close", color = Brand.Muted) } },
+    )
+}
+
+/** "Song | Video": song shows the artwork in the video's place (the audio is the same either way). */
+@Composable
+private fun SongVideoSwitch(vm: AppViewModel, track: Track) {
+    if (track.isLocal) return // files on the phone have no video
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+        Chip("Song", !vm.videoMode) { vm.changeVideoMode(false) }
+        Chip("Video", vm.videoMode) { vm.changeVideoMode(true) }
     }
 }
 
@@ -277,7 +335,7 @@ private fun PlayerTopBar(vm: AppViewModel, track: Track) {
 private fun TitleRow(vm: AppViewModel, track: Track) {
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(track.title, Modifier.basicMarquee(), color = Brand.Paper, fontWeight = FontWeight.Black, fontSize = 22.sp, maxLines = 1)
+            Text(vm.titleOf(track), Modifier.basicMarquee(), color = Brand.Paper, fontWeight = FontWeight.Black, fontSize = 22.sp, maxLines = 1)
             Text(
                 track.artist,
                 Modifier.clickable(enabled = track.artistId != null) { vm.openArtist(track.artistId, track.artist) },
@@ -328,12 +386,14 @@ private fun LazyListScope.upNext(vm: AppViewModel, q: dev.foulfoxhacks.betteryts
             }
         }
     }
-    if (q.tracks.isNotEmpty()) {
-        item(key = "queue-actions") {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    item(key = "queue-actions") {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (q.tracks.isNotEmpty()) {
                 BrandButton("Save as playlist", { vm.saveQueueAsPlaylist() }, icon = AppIcons.PlaylistAdd)
+                BrandButton("Remove repeats", { vm.dedupeQueue() })
                 BrandButton("Clear", { vm.clearQueue() }, icon = AppIcons.Delete)
             }
+            BrandButton("Previous queues", { vm.openPreviousQueues() }, icon = AppIcons.History)
         }
     }
     itemsIndexed(q.tracks, key = { i, t -> "q-$i-" + t.id }) { i, t ->
@@ -378,10 +438,12 @@ private fun LazyListScope.related(vm: AppViewModel, track: Track) {
 private const val LYRICS_FIRST_ROW = 5
 
 /** Synced lyrics, one row per line: the current line is highlighted; tap a line to jump there. */
-private fun LazyListScope.lyricsItems(vm: AppViewModel, player: PlayerController, track: Track) {
+private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntState) {
     item(key = "lyrics-head") {
         LaunchedEffect(track.id) { vm.loadLyrics(track) }
         Text("LYRICS FROM LRCLIB", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = LabelStyle, fontSize = 10.sp, color = Brand.Muted)
+        // Timing: music videos with an intro run behind the album audio LRCLIB times to.
+        if ((vm.lyrics[track.id] as? Load.Ready)?.value?.synced?.isNotEmpty() == true) LyricsTiming(vm, track)
     }
     when (val state = vm.lyrics[track.id]) {
         is Load.Ready -> {
@@ -389,12 +451,12 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, player: PlayerController
             when {
                 l == null -> item { EmptyNote("No lyrics found", "LRCLIB doesn't have this song yet.") }
                 l.instrumental -> item { EmptyNote("Instrumental", "No lyrics: enjoy the music.") }
-                l.synced.isNotEmpty() -> itemsIndexed(l.synced, key = { i, _ -> "lyric-$i" }) { i, line ->
-                    val current = l.synced.indexOfLast { it.time <= player.position + 0.3f }
+                l.synced.isNotEmpty() -> itemsIndexed(l.synced, key = { i, _ -> "lyric-$i" }) { i, row ->
+                    val current = line.intValue
                     val active = i == current
                     Text(
-                        line.text.ifBlank { "♪" },
-                        Modifier.fillMaxWidth().clickable { vm.seek(line.time) }.padding(horizontal = 16.dp, vertical = 5.dp),
+                        row.text.ifBlank { "♪" },
+                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceIn(0f, ((track.durationSeconds?.toFloat() ?: Float.MAX_VALUE) - 1f).coerceAtLeast(0f))) }.padding(horizontal = 16.dp, vertical = 5.dp),
                         color = when {
                             active -> Brand.Gold
                             i < current -> Brand.Muted.copy(alpha = 0.6f)
@@ -414,14 +476,53 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, player: PlayerController
     }
 }
 
-/** Keeps the current lyric line in view, unless the user is scrolling the list themself. */
+/** Small lead so a line lights up as it's sung, not just after. */
+private const val LYRICS_LEAD = 0.2f
+
+/**
+ * Follows the song: the current line is worked out from the player's smoothed clock about 16 times
+ * a second (the players only report twice a second), with this song's timing nudge applied, and
+ * kept in view unless the user is scrolling the list themself.
+ */
 @Composable
-private fun LyricsAutoScroll(vm: AppViewModel, player: PlayerController, track: Track, list: androidx.compose.foundation.lazy.LazyListState) {
+private fun LyricsAutoScroll(vm: AppViewModel, player: PlayerController, track: Track, list: androidx.compose.foundation.lazy.LazyListState, line: MutableIntState) {
     val lines = (vm.lyrics[track.id] as? Load.Ready)?.value?.synced.orEmpty()
     if (lines.isEmpty()) return
-    val current = lines.indexOfLast { it.time <= player.position + 0.3f }
+    val offset = vm.lyricsOffset(track.id)
+    val times = remember(lines) { lines.map { it.time } }
+    LaunchedEffect(line, times, offset) {
+        while (true) {
+            line.intValue = currentLyric(times, player.livePosition() - offset + LYRICS_LEAD)
+            delay(60)
+        }
+    }
+    val current = line.intValue
     LaunchedEffect(current) {
         if (current >= 0 && !list.isScrollInProgress) list.animateScrollToItem((LYRICS_FIRST_ROW + current - 3).coerceAtLeast(0))
+    }
+}
+
+/** Index of the last line whose time has come (−1 before the first). [times] is sorted. */
+internal fun currentLyric(times: List<Float>, at: Float): Int {
+    var lo = 0
+    var hi = times.size
+    while (lo < hi) {
+        val mid = (lo + hi) / 2
+        if (times[mid] <= at) lo = mid + 1 else hi = mid
+    }
+    return lo - 1
+}
+
+/** "Lyrics timing: Earlier · +0.5 s · Later", remembered per song. */
+@Composable
+private fun LyricsTiming(vm: AppViewModel, track: Track) {
+    val offset = vm.lyricsOffset(track.id)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Timing", color = Brand.Muted, fontSize = 12.sp)
+        Chip("Earlier", false) { vm.nudgeLyrics(track.id, -0.5f) }
+        Text(if (offset == 0f) "in sync" else "%+.1f s".format(offset), color = if (offset == 0f) Brand.Muted else Brand.Gold, fontSize = 12.sp)
+        Chip("Later", false) { vm.nudgeLyrics(track.id, 0.5f) }
+        if (offset != 0f) Chip("Reset", false) { vm.nudgeLyrics(track.id, -offset) }
     }
 }
 

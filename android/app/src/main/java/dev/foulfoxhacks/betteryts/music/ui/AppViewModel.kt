@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -22,6 +23,7 @@ import dev.foulfoxhacks.betteryts.music.core.Item
 import dev.foulfoxhacks.betteryts.music.core.Library
 import dev.foulfoxhacks.betteryts.music.core.Link
 import dev.foulfoxhacks.betteryts.music.core.QueueState
+import dev.foulfoxhacks.betteryts.music.core.SavedQueue
 import dev.foulfoxhacks.betteryts.music.core.Repeat
 import dev.foulfoxhacks.betteryts.music.core.SmartPlaylist
 import dev.foulfoxhacks.betteryts.music.core.SmartRule
@@ -133,6 +135,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var resumeEnabled by mutableStateOf(playPrefs.getBoolean("resume", true))
         private set
 
+    /** Captions turn on for songs that have them (the player's Sound panel picks the language). */
+    var captionsOn by mutableStateOf(playPrefs.getBoolean("captions", true))
+        private set
+
+    /** Video or song: song mode shows the artwork over the (still playing) video. Remembered. */
+    var videoMode by mutableStateOf(playPrefs.getBoolean("video", true))
+        private set
+
+    fun changeVideoMode(on: Boolean) {
+        videoMode = on
+        playPrefs.edit().putBoolean("video", on).apply()
+    }
+
+    /**
+     * Per-song lyric timing in seconds (+ = lines later). LRCLIB times lyrics to the album audio;
+     * a music video with an intro or a different cut is off by a fixed amount, so it's remembered.
+     */
+    private val lyricsOffsets = mutableStateMapOf<String, Float>()
+
+    fun lyricsOffset(id: String): Float = lyricsOffsets[id] ?: playPrefs.getFloat("lyr:$id", 0f)
+
+    fun nudgeLyrics(id: String, step: Float) {
+        val v = (Math.round((lyricsOffset(id) + step) * 10) / 10f).coerceIn(-60f, 60f)
+        lyricsOffsets[id] = v
+        playPrefs.edit().apply { if (v == 0f) remove("lyr:$id") else putFloat("lyr:$id", v) }.apply()
+    }
+
     /** Resume positions are saved twice a second by the player; only write every few seconds. */
     private var lastProgressAt = 0L
     private var endedId: String? = null
@@ -146,6 +175,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             settings = Core.settings()
             applyPlugins()
             library = Core.library()
+            statsSwitchedOff = library.statsOff
             queue = Core.queueGet()
             restoreQueue()
         } catch (e: CoreException) {
@@ -385,6 +415,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     fun attach(p: PlayerController) {
         player = p
         p.listener = this
+        p.captionsAuto = captionsOn
         speed = playPrefs.getFloat("speed", 1f).takeIf { it in 0.5f..2f } ?: 1f
         p.applySpeed(speed)
         p.setVolumePercent(curve(volumeSlider))
@@ -573,6 +604,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         stations = Core.stationStop()
     }
 
+    /**
+     * Shows a queue the core already accepted, leaving the station. The queue is applied before
+     * anything is awaited (so a song ending meanwhile can't advance the wrong queue), and a failed
+     * station stop doesn't undo it.
+     */
+    private suspend fun applyLeavingStation(q: QueueState) {
+        val had = station != null
+        station = null
+        applyQueue(q)
+        if (had) {
+            try {
+                stations = Core.stationStop()
+            } catch (_: CoreException) {
+            }
+        }
+    }
+
     /** With 3 or fewer songs left, adds more from the station (or starts one from what's playing). */
     private fun topUpRadio() {
         val q = queue
@@ -631,6 +679,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         resumeEnabled = on
         playPrefs.edit().putBoolean("resume", on).apply()
         message = if (on) "Songs will resume where you left off" else "Songs always start from the beginning"
+    }
+
+    fun setCaptions(on: Boolean) {
+        captionsOn = on
+        player?.captionsAuto = on
+        playPrefs.edit().putBoolean("captions", on).apply()
+        message = if (on) "Captions turn on when a song has them" else "Captions stay off unless you pick one"
     }
 
     // ---- Sound: precise and exponential volume, skip silence, equalizer, compressor ----
@@ -754,7 +809,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         library = lib
         if (on == true) {
             say("Disliked: you won't hear it on stations${if (skipDisliked) " and it's skipped in the queue" else ""}", "Undo" to { toggleDislike(track); Unit })
-            if (queue.current?.id == track.id && skipDisliked && room == null) next()
+            if (queue.current?.id == track.id && skipDisliked && room == null) next(byUser = false)
         } else {
             message = "Dislike removed"
         }
@@ -1100,8 +1155,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
         io {
             // A new list you chose; when it runs out, a new station grows from its last song.
-            stopStation()
-            applyQueue(Core.queueSet(tracks, start, shuffle))
+            val q = Core.queueSet(tracks, start, shuffle, remember = true)
+            applyLeavingStation(q)
             playCurrent()
         }
     }
@@ -1135,13 +1190,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         if (p.currentId == null) playCurrent() else p.toggle()
     }
 
-    fun next() {
+    /** [byUser] is false when the app moves on by itself (an error, a disliked song): not a skip in stats. */
+    fun next(byUser: Boolean = true) {
         if (room != null) {
             roomSend("next")
             return
         }
         val skipped = queue.current
-        if (skipped != null && (player?.position ?: 0f) < 30f) stationFeedback(skipped, "skip")
+        if (skipped != null && (player?.position ?: 0f) < 30f) {
+            stationFeedback(skipped, "skip")
+            if (byUser && !statsSwitchedOff) {
+                val day = java.time.LocalDate.now().toEpochDay()
+                io { runCatching { Core.skipped(skipped.id, day) } }
+            }
+        }
         nextLocal()
     }
 
@@ -1257,15 +1319,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     }
 
     /** Clears the queue; the snackbar offers Undo for a few seconds. */
+    /** Up next › Previous queues; null while closed. */
+    var previousQueues by mutableStateOf<Load<List<SavedQueue>>?>(null)
+
+    private var previousQueuesLoad = 0
+
+    fun openPreviousQueues() {
+        val token = ++previousQueuesLoad
+        previousQueues = Load.Loading
+        io {
+            val r: Load<List<SavedQueue>> = runCatching { Load.Ready(Core.queueHistory()) }.getOrElse { Load.Failed(it.message ?: "Couldn't load previous queues") }
+            // Closed (or opened again) meanwhile: drop this answer.
+            if (token == previousQueuesLoad && previousQueues != null) previousQueues = r
+        }
+    }
+
+    fun closePreviousQueues() {
+        previousQueuesLoad++
+        previousQueues = null
+    }
+
+    /** Plays a previous queue from the song that was playing; the current queue is kept in its place. */
+    fun restorePreviousQueue(index: Int, saved: SavedQueue) {
+        closePreviousQueues()
+        if (!notInRoom("Restoring a queue")) return
+        io {
+            val q = Core.queueRestore(index, saved.savedAt)
+            applyLeavingStation(q)
+            playCurrent()
+            say("Previous queue restored")
+        }
+    }
+
+    fun dedupeQueue() {
+        if (!notInRoom("Changing the queue")) return
+        io {
+            val (q, removed) = Core.queueDedupe()
+            applyQueue(q)
+            say(if (removed == 0) "No repeats in the queue" else "Removed $removed repeat${if (removed == 1) "" else "s"}")
+        }
+    }
+
     fun clearQueue() {
         if (!notInRoom("Clearing the queue")) return
         val before = queue
         if (before.tracks.isEmpty()) return
         val at = player?.position ?: 0f
         io {
-            stopStation()
+            val q = Core.queueClear(remember = true)
             player?.pause()
-            applyQueue(Core.queueClear())
+            applyLeavingStation(q)
             val undo: () -> Unit = {
                 io {
                     applyQueue(Core.queueSet(before.tracks, before.position.coerceAtLeast(0), shuffle = false))
@@ -1302,15 +1405,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
     }
 
+    /** Goes up with every recorded play, so views sorted by plays know to re-sort. */
+    var playsRecorded by mutableIntStateOf(0)
+        private set
+
     override fun onStartedPlaying(id: String) {
         val t = queue.current?.takeIf { it.id == id } ?: return
         val now = java.time.ZonedDateTime.now()
         if (skipDisliked && library.isDisliked(t.id) && room == null) {
             message = "Skipped a song you disliked"
-            next()
+            next(byUser = false)
             return
         }
-        io { library = Core.played(t, now.hour, now.toLocalDate().toEpochDay()) }
+        io {
+            // Whether the play counts is decided now, when it happens, not when the core gets to it.
+            library = Core.played(t, now.hour, now.toLocalDate().toEpochDay(), count = !statsSwitchedOff)
+            playsRecorded++
+        }
         stationFeedback(t, "played")
         playTrack = t
         playStartedAt = System.currentTimeMillis()
@@ -1322,6 +1433,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     private var listenId: String? = null
     private var listenAt = -1f
     private var listenSeconds = 0f
+    /** The local day the buffered seconds belong to. */
+    private var listenDay = 0L
 
     /** The play being timed for scrobbling: song, start time, seconds listened. */
     private var playTrack: Track? = null
@@ -1349,24 +1462,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         listenAt = seconds
         // Ticks come every half second; anything bigger is a seek, not listening.
         if (player?.playing == true && step > 0f && step <= 2.5f) {
-            listenSeconds += step
+            // A new day: report what belongs to the old one first.
+            val today = java.time.LocalDate.now().toEpochDay()
+            if (today != listenDay) {
+                flushListening(keep = true)
+                listenDay = today
+            }
+            // Time while stats are off is never counted, not even later.
+            if (!statsSwitchedOff) listenSeconds += step
             if (playTrack?.id == id) playListened += step
         }
         if (listenSeconds >= 120f) flushListening(keep = true)
     }
 
-    private fun flushListening(keep: Boolean = false) {
-        val id = listenId ?: return
+    /** Takes the buffered listening (song, seconds, day) for reporting; null when there's none. */
+    private fun takeListening(keep: Boolean): Triple<String, Long, Long>? {
+        val id = listenId ?: return null
         val secs = listenSeconds.toLong()
         listenSeconds = 0f
         if (!keep) listenId = null
-        if (secs <= 0) return
+        return if (secs > 0) Triple(id, secs, listenDay) else null
+    }
+
+    private suspend fun reportListening(p: Triple<String, Long, Long>) {
+        try {
+            Core.listened(p.first, p.second, p.third)
+        } catch (_: CoreException) {
+        }
+    }
+
+    private fun flushListening(keep: Boolean = false) {
+        val p = takeListening(keep) ?: return
         viewModelScope.launch {
             ready.join()
-            try {
-                Core.listened(id, secs)
-            } catch (_: CoreException) {
-            }
+            reportListening(p)
         }
     }
 
@@ -1408,7 +1537,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         if (id == null || queue.current?.id != id) return
         viewModelScope.launch {
             delay(1500)
-            if (queue.current?.id == id) next()
+            if (queue.current?.id == id) next(byUser = false)
         }
     }
 
@@ -1566,6 +1695,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         } catch (e: CoreException) {
             Load.Failed(e.message ?: "Couldn't work out your stats")
         }
+    }
+
+    /**
+     * The stats switch as the user last set it. Kept apart from [library], which any older library
+     * reply can overwrite; set at start-up, on the switch (right away) and from the core's answer.
+     */
+    var statsSwitchedOff by mutableStateOf(false)
+        private set
+
+    /** A switch change is on its way to the core; further taps wait, so changes can't overtake. */
+    private var statsSwitchBusy = false
+
+    fun setStatsOff(off: Boolean) {
+        if (statsSwitchBusy || off == statsSwitchedOff) return
+        statsSwitchBusy = true
+        val was = statsSwitchedOff
+        statsSwitchedOff = off
+        // Time listened before switching off still counts: reported first, in the same job.
+        val pending = if (off) takeListening(keep = true) else null
+        io {
+            pending?.let { reportListening(it) }
+            try {
+                applyStatsOff(off)
+            } catch (e: CoreException) {
+                statsSwitchedOff = was
+                throw e
+            } finally {
+                statsSwitchBusy = false
+            }
+        }
+    }
+
+    private suspend fun applyStatsOff(off: Boolean) {
+        library = Core.setStatsOff(off)
+        statsSwitchedOff = library.statsOff
+        message = if (off) "Listening stats are off" else "Listening stats are on"
+        loadInsights()
     }
 
     fun clearListeningStats() = io {
@@ -1924,13 +2090,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         private set
     val lyrics = mutableStateMapOf<String, Load<Core.Lyrics?>>()
 
+    /** Community titles from DeArrow (the plugin is off by default), keyed by video ID. */
+    var betterTitles by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** The title to show for a song: DeArrow's when it has one, YouTube's otherwise. */
+    fun titleOf(t: Track): String = betterTitles[t.id] ?: t.title
+
     private fun onTrackChanged(t: Track) {
         skippedUntil = 0f
         updateAlbumColor(t)
         if (settings.activeCommunity.isNotEmpty()) roomMain.post { sendNowPlaying(force = true) }
         dislikes = null
-        // SponsorBlock and dislike counts are YouTube data; device files have neither.
+        // SponsorBlock, DeArrow and dislike counts are YouTube data; device files have none.
         if (t.isLocal) return
+        if (pluginOn("dearrow") && t.id !in betterTitles) {
+            viewModelScope.launch {
+                val better = try { Core.dearrow(t.id) } catch (_: CoreException) { null }
+                if (better != null && better != t.title) {
+                    if (betterTitles.size >= 200) betterTitles = emptyMap()
+                    betterTitles = betterTitles + (t.id to better)
+                }
+            }
+        }
         if (pluginOn("sponsorblock") && t.id !in segmentsFor) {
             viewModelScope.launch {
                 segmentsFor[t.id] = try { Core.segments(t.id) } catch (_: CoreException) { emptyList() }

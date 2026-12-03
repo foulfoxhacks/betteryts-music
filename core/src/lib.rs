@@ -28,9 +28,9 @@ pub mod recommend;
 pub mod scrobble;
 pub mod spotify;
 pub mod stations;
-pub mod sync;
 pub mod qr;
 pub mod backup;
+pub mod sync;
 pub mod inworld;
 pub mod spotify_account;
 #[cfg(test)]

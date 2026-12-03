@@ -1,278 +1,380 @@
-//! End-to-end encrypted library sync between the app, the desktop app and the website.
+//! BetterYTS Sync: end-to-end encrypted library sync with the website and other devices.
 //!
-//! The protocol (shared with the website's web/sync.js; spec in the betteryts repo, docs/sync.md):
-//! - A **sync code** (`BTS1-…`, 32 random bytes in Crockford base32) is the only secret. Devices
-//!   that have it derive, by SHA-256 with labels: the vault ID, the auth secret the server checks
-//!   (it stores only its hash), and the AES-256-GCM key. The server only ever sees ciphertext.
-//! - The payload is `{ format: "betteryts-sync", version: 1, backup, ledger }`: a normal backup
-//!   plus a **ledger** recording, per item (liked song, playlist, followed artist, dislike, smart
-//!   playlist, settings), when it last changed and its content hash, or that it was removed.
-//!   Merging takes the newest change per item, so removals propagate and nothing ping-pongs.
-//! - Writes carry the version they were based on; a stale write gets 409 and the device merges
-//!   again (optimistic concurrency).
+//! The other half of this protocol is the website's `web/sync.js` (spec: betteryts `docs/sync.md`).
+//! The server (`/api/sync/{vaultId}`) only ever stores ciphertext, so a sync code is the only
+//! secret: it is turned into a vault ID, an auth secret and an AES-256-GCM key with SHA-256, and
+//! never leaves the user's devices.
+//!
+//! Conflicts are resolved per item rather than per library: a ledger records, for every liked
+//! song, subscription, dislike, playlist, smart playlist and the settings, when it last changed
+//! and a hash of what it was. The newest change wins, so liking a song on the phone and renaming a
+//! playlist on the website both survive. The play queue and play statistics are not synced.
+//!
+//! Deviation from the spec: `docs/sync.md` unions recent-play history across devices, but this
+//! implementation leaves it out entirely — it is neither merged nor uploaded, so each device keeps
+//! its own. The website tolerates that (its `arr()` helpers read a missing list as empty), and it
+//! keeps its own history when the app's payload has none; the app ignores the site's history.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::api::Api;
+use crate::backup::{self, Mode};
+use crate::library::Store;
+use crate::plugins::Settings;
+
 pub const FORMAT: &str = "betteryts-sync";
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-/// Removals older than this are forgotten (every device has long since seen them).
+/// Removals are remembered for this long, so a device that was off for a while learns about them.
 const TOMBSTONE_MS: u64 = 180 * 24 * 3600 * 1000;
+/// The server refuses ciphertext over 3,000,000 base64 characters.
+const MAX_CIPHERTEXT: usize = 3_000_000;
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// Rules' fields, in the order the website hashes them.
+const RULE_FIELDS: [&str; 13] = ["source", "minSeconds", "maxSeconds", "artist", "title", "minPlays", "maxPlays", "playedWithinDays", "notPlayedForDays", "excludeLive", "excludeDevice", "sort", "limit"];
 
 // ---------------------------------------------------------------------------------------------
-// Keys
+// Keys and codes
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Debug)]
-pub struct SyncKey(pub [u8; 32]);
-
-fn hex(b: &[u8]) -> String {
-	b.iter().map(|x| format!("{x:02x}")).collect()
+fn hex(bytes: &[u8]) -> String {
+	bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-impl SyncKey {
-	pub fn generate() -> SyncKey {
-		SyncKey(crate::link::RoomKey::generate().0)
-	}
+fn sha256(text: &str) -> [u8; 32] {
+	let mut hasher = Sha256::new();
+	hasher.update(text.as_bytes());
+	let mut out = [0u8; 32];
+	out.copy_from_slice(&hasher.finalize());
+	out
+}
 
-	/// `BTS1-XXXX-XXXX-…` (52 base32 characters in groups of four).
-	pub fn code(&self) -> String {
-		let mut bits = 0u32;
-		let mut n = 0;
-		let mut out = String::new();
-		for &b in &self.0 {
-			bits = (bits << 8) | b as u32;
-			n += 8;
-			while n >= 5 {
-				n -= 5;
-				out.push(CROCKFORD[((bits >> n) & 31) as usize] as char);
-			}
-		}
-		if n > 0 {
-			out.push(CROCKFORD[((bits << (5 - n)) & 31) as usize] as char);
-		}
-		let groups: Vec<String> = out.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
-		format!("BTS1-{}", groups.join("-"))
-	}
+fn sha256_hex(text: &str) -> String {
+	hex(&sha256(text))
+}
 
-	/// Accepts the code with or without dashes, any case; O/I/L read as 0/1/1 (Crockford).
-	pub fn parse(code: &str) -> Option<SyncKey> {
-		let body = code.trim().to_ascii_uppercase();
-		let body = body.strip_prefix("BTS1").unwrap_or(&body);
-		let chars: Vec<u8> = body.bytes().filter(|c| c.is_ascii_alphanumeric()).map(|c| match c { b'O' => b'0', b'I' | b'L' => b'1', c => c }).collect();
-		if chars.len() != 52 {
-			return None;
-		}
-		let mut bits = 0u64;
-		let mut n = 0;
-		let mut out = Vec::with_capacity(32);
-		for c in chars {
-			let v = CROCKFORD.iter().position(|&x| x == c)? as u64;
-			bits = (bits << 5) | v;
-			n += 5;
-			if n >= 8 {
-				n -= 8;
-				out.push(((bits >> n) & 0xff) as u8);
-			}
-		}
-		out.truncate(32);
-		Some(SyncKey(out.try_into().ok()?))
+/// 32 fresh random bytes: the sync code behind them is the vault's only key.
+pub fn new_key() -> [u8; 32] {
+	let mut key = [0u8; 32];
+	if getrandom::getrandom(&mut key).is_err() {
+		// No OS randomness: an unpredictable-but-unique key beats panicking on startup. Sync
+		// would be unsafe to use, so nothing is stored until the user asks for a code.
+		let seed = format!("{}:{}:{}", std::process::id(), Store::now(), &key as *const _ as usize);
+		key = sha256(&seed);
 	}
+	key
+}
 
-	fn sub(&self, label: &str) -> [u8; 32] {
-		Sha256::digest(format!("betteryts-sync:{label}:{}", hex(&self.0)).as_bytes()).into()
-	}
-	pub fn vault_id(&self) -> String {
-		hex(&self.sub("id"))[..32].to_string()
-	}
-	pub fn auth(&self) -> String {
-		hex(&self.sub("auth"))
-	}
-
-	/// AES-256-GCM with a random 12-byte IV; the vault ID is bound in as associated data.
-	pub fn encrypt(&self, plaintext: &[u8]) -> Result<(String, String), String> {
-		let cipher = Aes256Gcm::new_from_slice(&self.sub("enc")).map_err(|e| e.to_string())?;
-		let mut iv = [0u8; 12];
-		iv.copy_from_slice(&SyncKey::generate().0[..12]);
-		let ct = cipher.encrypt(Nonce::from_slice(&iv), Payload { msg: plaintext, aad: self.vault_id().as_bytes() }).map_err(|_| "Couldn't encrypt".to_string())?;
-		Ok((B64.encode(iv), B64.encode(ct)))
-	}
-
-	pub fn decrypt(&self, iv: &str, data: &str) -> Result<Vec<u8>, String> {
-		let cipher = Aes256Gcm::new_from_slice(&self.sub("enc")).map_err(|e| e.to_string())?;
-		let iv = B64.decode(iv).map_err(|_| "Bad sync data".to_string())?;
-		let ct = B64.decode(data).map_err(|_| "Bad sync data".to_string())?;
-		if iv.len() != 12 {
-			return Err("Bad sync data".into());
+/// `BTS1-XXXX-XXXX-…`: 52 Crockford base32 characters in groups of four.
+pub fn code_of(key: &[u8; 32]) -> String {
+	let mut bits: u64 = 0;
+	let mut n = 0u32;
+	let mut out = String::with_capacity(52);
+	for b in key {
+		bits = (bits << 8) | u64::from(*b);
+		n += 8;
+		while n >= 5 {
+			n -= 5;
+			out.push(CROCKFORD[((bits >> n) & 31) as usize] as char);
 		}
-		cipher.decrypt(Nonce::from_slice(&iv), Payload { msg: &ct, aad: self.vault_id().as_bytes() }).map_err(|_| "The synced library couldn't be decrypted (wrong code?)".to_string())
+		bits &= (1 << n) - 1;
 	}
+	if n > 0 {
+		out.push(CROCKFORD[((bits << (5 - n)) & 31) as usize] as char);
+	}
+	let groups: Vec<&str> = (0..out.len()).step_by(4).map(|i| &out[i..(i + 4).min(out.len())]).collect();
+	format!("BTS1-{}", groups.join("-"))
+}
+
+/// Forgiving parse: any case, with or without dashes, O/I/L read as 0/1/1 like Crockford says.
+pub fn parse_code(code: &str) -> Option<[u8; 32]> {
+	let upper = code.trim().to_uppercase();
+	let body = upper.strip_prefix("BTS1").unwrap_or(&upper);
+	let chars: Vec<u8> = body
+		.bytes()
+		.filter(|b| b.is_ascii_alphanumeric())
+		.map(|b| match b {
+			b'O' => b'0',
+			b'I' | b'L' => b'1',
+			_ => b,
+		})
+		.collect();
+	if chars.len() != 52 {
+		return None;
+	}
+	let mut bits: u64 = 0;
+	let mut n = 0u32;
+	let mut out = Vec::with_capacity(32);
+	for c in chars {
+		let v = CROCKFORD.iter().position(|x| *x == c)? as u64;
+		bits = (bits << 5) | v;
+		n += 5;
+		if n >= 8 {
+			n -= 8;
+			out.push(((bits >> n) & 0xff) as u8);
+			bits &= (1 << n) - 1;
+		}
+	}
+	out.truncate(32);
+	(out.len() == 32).then(|| {
+		let mut key = [0u8; 32];
+		key.copy_from_slice(&out);
+		key
+	})
+}
+
+/// The vault's 32-character ID, used in the URL path: the first halves of SHA-256 over
+/// `betteryts-sync:id:<key hex>`. Both the app and the website assert this exact string for the
+/// all-sevens key.
+pub fn vault_id(key: &[u8; 32]) -> String {
+	sha256_hex(&format!("betteryts-sync:id:{}", hex(key)))[..32].to_string()
+}
+
+pub fn auth_of(key: &[u8; 32]) -> String {
+	sha256_hex(&format!("betteryts-sync:auth:{}", hex(key)))
+}
+
+fn encryption_key(key: &[u8; 32]) -> [u8; 32] {
+	sha256(&format!("betteryts-sync:enc:{}", hex(key)))
+}
+
+/// AES-256-GCM with a random IV and the vault ID as associated data.
+pub fn encrypt(key: &[u8; 32], plaintext: &str) -> Result<(String, String), String> {
+	let cipher = Aes256Gcm::new_from_slice(&encryption_key(key)).map_err(|_| "Couldn't encrypt the library".to_string())?;
+	let mut iv = [0u8; 12];
+	getrandom::getrandom(&mut iv).map_err(|_| "Couldn't encrypt the library".to_string())?;
+	let sealed = cipher
+		.encrypt(Nonce::from_slice(&iv), Payload { msg: plaintext.as_bytes(), aad: vault_id(key).as_bytes() })
+		.map_err(|_| "Couldn't encrypt the library".to_string())?;
+	Ok((base64::engine::general_purpose::STANDARD.encode(iv), base64::engine::general_purpose::STANDARD.encode(sealed)))
+}
+
+pub fn decrypt(key: &[u8; 32], iv: &str, data: &str) -> Result<String, String> {
+	let cipher = Aes256Gcm::new_from_slice(&encryption_key(key)).map_err(|_| "The synced library couldn't be decrypted (wrong code?)".to_string())?;
+	let iv = base64::engine::general_purpose::STANDARD.decode(iv).map_err(|_| "The synced library couldn't be decrypted (wrong code?)".to_string())?;
+	let data = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "The synced library couldn't be decrypted (wrong code?)".to_string())?;
+	if iv.len() != 12 {
+		return Err("The synced library couldn't be decrypted (wrong code?)".into());
+	}
+	let plain = cipher.decrypt(Nonce::from_slice(&iv), Payload { msg: &data, aad: vault_id(key).as_bytes() }).map_err(|_| "The synced library couldn't be decrypted (wrong code?)".to_string())?;
+	String::from_utf8(plain).map_err(|_| "The synced library couldn't be decrypted (wrong code?)".into())
 }
 
 // ---------------------------------------------------------------------------------------------
-// Items, ledger and merge (mirrored in web/sync.js)
+// Items, ledger and merge
 // ---------------------------------------------------------------------------------------------
 
-/// FNV-1a 32-bit, hex: a content fingerprint both sides compute the same way.
-pub fn fnv(s: &str) -> String {
+/// FNV-1a 32 over UTF-8, hex: the content hash both implementations use.
+pub fn fnv(text: &str) -> String {
 	let mut h: u32 = 0x811c9dc5;
-	for b in s.as_bytes() {
-		h ^= *b as u32;
+	for b in text.as_bytes() {
+		h ^= u32::from(*b);
 		h = h.wrapping_mul(0x01000193);
 	}
 	format!("{h:08x}")
 }
 
-fn arr<'a>(v: &'a Value, path: &str) -> &'a [Value] {
-	v.pointer(path).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-}
-fn s<'a>(v: &'a Value, k: &str) -> &'a str {
-	v.get(k).and_then(Value::as_str).unwrap_or("")
+/// Ledger: key → (when it changed, its content hash or None when removed).
+pub type Ledger = BTreeMap<String, (u64, Option<String>)>;
+pub type Snapshot = BTreeMap<String, String>;
+/// key → (hash, value).
+pub type Items = BTreeMap<String, (String, Value)>;
+
+fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+	v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
 }
 
-/// The fields of a smart-playlist rule, in a fixed order, so both sides hash it the same way.
-fn rule_text(r: &Value) -> String {
-	let f = |k: &str| match r.get(k) {
-		Some(Value::Number(n)) => n.as_f64().map(|x| format!("{}", x.round() as i64)).unwrap_or_default(),
-		Some(Value::String(t)) => t.clone(),
-		Some(Value::Bool(b)) => (*b as u8).to_string(),
-		_ => String::new(),
-	};
-	["source", "minSeconds", "maxSeconds", "artist", "title", "minPlays", "maxPlays", "playedWithinDays", "notPlayedForDays", "excludeLive", "excludeDevice", "sort", "limit"].iter().map(|k| f(k)).collect::<Vec<_>>().join("|")
+fn id_of(v: &Value) -> String {
+	v.get("id").and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn name_of(v: &Value) -> String {
+	v.get("name").and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn rule_text(rule: &Value) -> String {
+	RULE_FIELDS
+		.iter()
+		.map(|k| match rule.get(*k) {
+			Some(Value::Number(n)) => n.as_f64().map(|f| format!("{}", f.round() as i64)).unwrap_or_default(),
+			Some(Value::String(s)) => s.clone(),
+			Some(Value::Bool(b)) => if *b { "1".into() } else { "0".into() },
+			_ => String::new(),
+		})
+		.collect::<Vec<_>>()
+		.join("|")
 }
 
 fn settings_text(st: &Value) -> String {
-	let mut skip: Vec<&str> = st.get("skip").and_then(Value::as_object).map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.as_str()).collect()).unwrap_or_default();
-	skip.sort_unstable();
-	format!("{}|{}|{}", s(st, "hiddenChannels"), s(st, "hiddenWords"), skip.join(","))
+	let hidden = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+	let mut skip: Vec<String> = st
+		.get("skip")
+		.and_then(Value::as_object)
+		.map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect())
+		.unwrap_or_default();
+	skip.sort();
+	format!("{}|{}|{}", hidden("hiddenChannels"), hidden("hiddenWords"), skip.join(","))
 }
 
-/// key → (content hash, value). Keys: f: liked, c: followed, p: playlist, d: disliked, s: smart, settings.
-pub fn items(backup: &Value) -> BTreeMap<String, (String, Value)> {
-	let mut m = BTreeMap::new();
-	for (prefix, path) in [("f:", "/library/favorites"), ("c:", "/library/subscriptions"), ("d:", "/library/disliked")] {
-		for v in arr(backup, path) {
-			let id = s(v, "id");
+/// Everything that syncs, with its hash: `f:` liked, `c:` subscriptions, `d:` disliked,
+/// `p:` playlists, `s:` smart playlists, `settings`.
+pub fn items(backup: &Value) -> Items {
+	let mut m = Items::new();
+	let lib = backup.get("library").filter(|l| l.is_object()).unwrap_or(&Value::Null);
+	for (prefix, key) in [("f:", "favorites"), ("c:", "subscriptions"), ("d:", "disliked")] {
+		for v in arr(lib, key) {
+			let id = id_of(v);
 			if !id.is_empty() {
 				m.insert(format!("{prefix}{id}"), ("1".to_string(), v.clone()));
 			}
 		}
 	}
-	for p in arr(backup, "/library/playlists") {
-		let id = s(p, "id");
+	for p in arr(lib, "playlists") {
+		let id = id_of(p);
 		if !id.is_empty() {
-			let ids: Vec<&str> = arr(p, "/items").iter().map(|t| s(t, "id")).collect();
-			m.insert(format!("p:{id}"), (fnv(&format!("{}\n{}", s(p, "name"), ids.join(","))), p.clone()));
+			let ids: Vec<String> = arr(p, "items").iter().map(id_of).collect();
+			m.insert(format!("p:{id}"), (fnv(&format!("{}\n{}", name_of(p), ids.join(","))), p.clone()));
 		}
 	}
-	for r in arr(backup, "/music/smart") {
-		let name = s(r, "name").to_lowercase();
-		if !name.is_empty() {
-			m.insert(format!("s:{name}"), (fnv(&rule_text(r.get("rule").unwrap_or(&Value::Null))), r.clone()));
+	if let Some(music) = backup.get("music") {
+		for r in arr(music, "smart") {
+			let name = name_of(r).to_lowercase();
+			if !name.is_empty() {
+				let rule = r.get("rule").cloned().unwrap_or(Value::Null);
+				m.insert(format!("s:{name}"), (fnv(&rule_text(&rule)), r.clone()));
+			}
 		}
 	}
-	if let Some(st) = backup.get("settings").filter(|v| v.is_object()) {
-		m.insert("settings".into(), (fnv(&settings_text(st)), st.clone()));
+	if let Some(st) = backup.get("settings").filter(|s| s.is_object()) {
+		m.insert("settings".to_string(), (fnv(&settings_text(st)), st.clone()));
 	}
 	m
 }
 
-/// When each item last changed, and its hash then (None = removed).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Entry(pub u64, pub Option<String>);
-
-pub type Ledger = BTreeMap<String, Entry>;
-
-/// Records what changed on this device since the last sync (`snapshot`: key → hash then).
-pub fn update_ledger(ledger: &mut Ledger, snapshot: &HashMap<String, String>, now: &BTreeMap<String, (String, Value)>, at: u64) {
-	for (k, (h, _)) in now {
-		if snapshot.get(k) != Some(h) {
-			ledger.insert(k.clone(), Entry(at, Some(h.clone())));
+/// Records local changes since the last sync: new content under its key, gone keys as removals.
+pub fn update_ledger(ledger: &mut Ledger, snapshot: &Snapshot, now: &Items, at: u64) {
+	for (k, (hash, _)) in now {
+		if snapshot.get(k) != Some(hash) {
+			ledger.insert(k.clone(), (at, Some(hash.clone())));
 		}
 	}
 	for k in snapshot.keys() {
 		if !now.contains_key(k) {
-			ledger.insert(k.clone(), Entry(at, None));
+			ledger.insert(k.clone(), (at, None));
 		}
 	}
 }
 
-/// Newest change per key wins; on a tie, presence beats removal, then the larger hash.
+/// Whether `a` is a newer change than `b`: later wins; on a tie, present beats removed, then the
+/// larger hash (so both sides pick the same winner).
+fn newer(a: &(u64, Option<String>), b: &(u64, Option<String>)) -> bool {
+	if a.0 != b.0 {
+		return a.0 > b.0;
+	}
+	if a.1.is_some() != b.1.is_some() {
+		return a.1.is_some();
+	}
+	a.1.clone().unwrap_or_default() > b.1.clone().unwrap_or_default()
+}
+
 pub fn merge_ledgers(a: &Ledger, b: &Ledger) -> Ledger {
 	let mut out = a.clone();
-	for (k, eb) in b {
-		let take = match out.get(k) {
-			None => true,
-			Some(ea) => (eb.0, eb.1.is_some(), eb.1.clone()) > (ea.0, ea.1.is_some(), ea.1.clone()),
-		};
-		if take {
-			out.insert(k.clone(), eb.clone());
+	for (k, e) in b {
+		match out.get(k) {
+			Some(have) if !newer(e, have) => {}
+			_ => {
+				out.insert(k.clone(), e.clone());
+			}
 		}
 	}
 	out
 }
 
-/// The merged backup: `local` with its synced sections rebuilt from the ledger's winners.
+/// Forgets removals older than 180 days.
+pub fn prune(ledger: &mut Ledger, now_ms: u64) {
+	ledger.retain(|_, (at, hash)| hash.is_some() || now_ms.saturating_sub(*at) < TOMBSTONE_MS);
+}
+
+/// The merged backup: `local`, with every synced section rebuilt from the ledger's winners.
 pub fn compose(ledger: &Ledger, local: &Value, remote: &Value) -> Value {
 	let li = items(local);
 	let ri = items(remote);
-	let pick = |k: &str, h: &str| -> Option<Value> {
-		[&li, &ri].iter().find_map(|m| m.get(k).filter(|(hh, _)| hh == h).map(|(_, v)| v.clone())).or_else(|| li.get(k).or(ri.get(k)).map(|(_, v)| v.clone()))
+	let pick = |k: &str, hash: &str| -> Option<Value> {
+		if let Some((h, v)) = li.get(k) {
+			if h == hash {
+				return Some(v.clone());
+			}
+		}
+		if let Some((h, v)) = ri.get(k) {
+			if h == hash {
+				return Some(v.clone());
+			}
+		}
+		li.get(k).or_else(|| ri.get(k)).map(|(_, v)| v.clone())
 	};
 	let live = |prefix: &str| -> Vec<(u64, Value)> {
-		let mut v: Vec<(u64, Value)> = ledger.iter().filter(|(k, e)| k.starts_with(prefix) && e.1.is_some()).filter_map(|(k, e)| pick(k, e.1.as_deref().unwrap_or("")).map(|v| (e.0, v))).collect();
-		// Newest first, as the libraries show them.
-		v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| s(&a.1, "id").cmp(s(&b.1, "id"))));
-		v
+		let mut out: Vec<(u64, Value)> = ledger
+			.iter()
+			.filter(|(k, (_, hash))| k.starts_with(prefix) && hash.is_some())
+			.filter_map(|(k, (at, hash))| pick(k, hash.as_deref()?).map(|v| (*at, v)))
+			.collect();
+		out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| id_of(&a.1).cmp(&id_of(&b.1))));
+		out
 	};
-	// Order: what's new from elsewhere first (newest first), then this device's own order.
-	let ordered = |prefix: &str, path: &str| -> Vec<Value> {
+	let ordered = |prefix: &str, local_list: &[Value]| -> Vec<Value> {
 		let live_items = live(prefix);
-		let local_ids: Vec<&str> = arr(local, path).iter().map(|v| s(v, "id")).collect();
-		let mut out: Vec<Value> = live_items.iter().filter(|(_, v)| !local_ids.contains(&s(v, "id"))).map(|(_, v)| v.clone()).collect();
-		for id in &local_ids {
-			if let Some((_, v)) = live_items.iter().find(|(_, v)| s(v, "id") == *id) {
+		let ids: Vec<String> = local_list.iter().map(id_of).collect();
+		let mut out: Vec<Value> = live_items.iter().filter(|(_, v)| !ids.contains(&id_of(v))).map(|(_, v)| v.clone()).collect();
+		for id in ids {
+			if let Some((_, v)) = live_items.iter().find(|(_, v)| id_of(v) == id) {
 				out.push(v.clone());
 			}
 		}
 		out
 	};
 	let mut out = local.clone();
-	let lib = out.get_mut("library").and_then(Value::as_object_mut);
-	if let Some(lib) = lib {
-		lib.insert("favorites".into(), json!(ordered("f:", "/library/favorites")));
-		lib.insert("subscriptions".into(), json!(ordered("c:", "/library/subscriptions")));
-		lib.insert("disliked".into(), json!(ordered("d:", "/library/disliked")));
-		lib.insert("playlists".into(), json!(ordered("p:", "/library/playlists")));
-		// History: both sides' plays, newest first, one entry per song.
-		let mut hist: Vec<Value> = arr(local, "/library/history").iter().chain(arr(remote, "/library/history")).cloned().collect();
-		hist.sort_by(|a, b| b.get("at").and_then(Value::as_u64).unwrap_or(0).cmp(&a.get("at").and_then(Value::as_u64).unwrap_or(0)));
-		let mut seen = HashSet::new();
-		hist.retain(|h| seen.insert(s(h, "id").to_string()));
-		hist.truncate(300);
-		lib.insert("history".into(), json!(hist));
+	if !out.is_object() {
+		out = json!({});
+	}
+	let empty = json!({});
+	let l = local.get("library").filter(|v| v.is_object()).unwrap_or(&empty);
+	let mut library = json!({});
+	if let Some(o) = library.as_object_mut() {
+		o.insert("favorites".into(), json!(ordered("f:", arr(l, "favorites"))));
+		o.insert("subscriptions".into(), json!(ordered("c:", arr(l, "subscriptions"))));
+		o.insert("disliked".into(), json!(ordered("d:", arr(l, "disliked"))));
+		o.insert("playlists".into(), json!(ordered("p:", arr(l, "playlists"))));
+		// Listening history stays on the device that played the song: the local entries are kept
+		// as they are, so applying a merge never drops them, and the other device's are ignored.
+		o.insert("history".into(), json!(arr(l, "history")));
 	}
 	let smart: Vec<Value> = live("s:").into_iter().map(|(_, v)| v).collect();
+	let mut music = out.get("music").cloned().filter(|m| m.is_object()).unwrap_or_else(|| json!({}));
+	if let Some(m) = music.as_object_mut() {
+		m.insert("smart".into(), json!(smart));
+	}
+	let settings_patch = ledger.get("settings").and_then(|(_, hash)| hash.as_deref()).and_then(|hash| pick("settings", hash));
 	if let Some(o) = out.as_object_mut() {
-		let music = o.entry("music").or_insert_with(|| json!({}));
-		if let Some(m) = music.as_object_mut() {
-			m.insert("smart".into(), json!(smart));
-		}
-		if let Some(Entry(_, Some(h))) = ledger.get("settings") {
-			if let Some(st) = pick("settings", h) {
-				let cur = o.entry("settings").or_insert_with(|| json!({}));
-				for k in ["hiddenChannels", "hiddenWords", "skip"] {
-					if let Some(v) = st.get(k) {
-						cur[k] = v.clone();
+		o.insert("library".into(), library);
+		o.insert("music".into(), music);
+		if let Some(st) = settings_patch {
+			let merged_settings = o.get_mut("settings").filter(|s| s.is_object());
+			match merged_settings.and_then(Value::as_object_mut) {
+				Some(s) => {
+					for k in ["hiddenChannels", "hiddenWords", "skip"] {
+						if let Some(v) = st.get(k) {
+							s.insert(k.to_string(), v.clone());
+						}
 					}
+				}
+				None => {
+					o.insert("settings".into(), st);
 				}
 			}
 		}
@@ -280,198 +382,503 @@ pub fn compose(ledger: &Ledger, local: &Value, remote: &Value) -> Value {
 	out
 }
 
-/// Drops removals every device has long since applied.
-pub fn prune(ledger: &mut Ledger, now: u64) {
-	ledger.retain(|_, e| e.1.is_some() || now.saturating_sub(e.0) < TOMBSTONE_MS);
-}
-
 // ---------------------------------------------------------------------------------------------
-// Device state and the network round trip
+// State
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Default, Debug)]
-#[serde(rename_all = "camelCase", default)]
-pub struct State {
+/// What this device remembers between syncs. The code is the vault's only key; it is kept with
+/// the rest of the app's private data (`sync.json`), never uploaded.
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncState {
+	#[serde(default)]
 	pub code: Option<String>,
+	#[serde(default)]
 	pub version: u64,
-	pub snapshot: HashMap<String, String>,
+	#[serde(default)]
+	pub snapshot: Snapshot,
+	#[serde(default)]
 	pub ledger: Ledger,
-	pub last_sync: u64,
+	#[serde(default)]
+	pub last_sync: Option<u64>,
+	#[serde(default)]
 	pub last_error: Option<String>,
 }
 
-pub fn state_path(dir: &Path) -> PathBuf {
-	dir.join("sync.json")
+impl SyncState {
+	/// Moves to another code: the new vault starts empty, so the next sync uploads this library.
+	pub fn set_code(&mut self, code: &str) -> Result<String, String> {
+		let key = parse_code(code).ok_or_else(|| "That isn't a BetterYTS sync code (it looks like BTS1-…)".to_string())?;
+		let normalized = code_of(&key);
+		self.code = Some(normalized.clone());
+		self.version = 0;
+		self.snapshot.clear();
+		self.ledger.clear();
+		self.last_sync = None;
+		self.last_error = None;
+		Ok(normalized)
+	}
+
+	pub fn view(&self) -> Value {
+		json!({
+			"enabled": self.code.is_some(),
+			"code": self.code,
+			"version": self.version,
+			"lastSync": self.last_sync,
+			"lastError": self.last_error,
+			"items": self.snapshot.len(),
+		})
+	}
 }
 
-pub fn load(dir: &Path) -> State {
-	std::fs::read_to_string(state_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+pub struct SyncStore {
+	path: Option<PathBuf>,
+	pub state: SyncState,
 }
 
-pub fn save(dir: &Path, st: &State) -> Result<(), String> {
-	let p = state_path(dir);
-	let tmp = p.with_extension("json.tmp");
-	std::fs::write(&tmp, serde_json::to_string(st).map_err(|e| e.to_string())?).map_err(|e| format!("Couldn't save sync state: {e}"))?;
-	std::fs::rename(&tmp, &p).map_err(|e| format!("Couldn't save sync state: {e}"))
+impl SyncStore {
+	pub fn in_memory() -> Self {
+		SyncStore { path: None, state: SyncState::default() }
+	}
+
+	pub fn open(dir: &Path) -> Self {
+		let path = dir.join("sync.json");
+		let state = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+		SyncStore { path: Some(path), state }
+	}
+
+	pub fn save(&self) -> Result<(), String> {
+		let Some(path) = &self.path else { return Ok(()) };
+		let tmp = path.with_extension("json.tmp");
+		std::fs::write(&tmp, serde_json::to_string(&self.state).map_err(|e| e.to_string())?).map_err(|e| format!("Couldn't save sync settings: {e}"))?;
+		std::fs::rename(&tmp, path).map_err(|e| format!("Couldn't save sync settings: {e}"))
+	}
 }
 
-/// What a sync did, for the UI.
-#[derive(Serialize, Debug, Default)]
-#[serde(rename_all = "camelCase")]
+// ---------------------------------------------------------------------------------------------
+// One sync round
+// ---------------------------------------------------------------------------------------------
+
 pub struct Outcome {
-	pub version: u64,
-	/// The merged backup to apply locally (None when the remote had nothing new).
-	#[serde(skip)]
-	pub merged: Option<Value>,
-	pub changed: bool,
 	pub uploaded: bool,
+	/// True when this device's library gains something from the merge.
+	pub changed: bool,
+	pub version: u64,
+	pub merged: Value,
 }
 
-/// One sync: record local changes, download, merge, upload (retrying on a conflict).
-/// `local` is this device's current backup JSON; `now` is Unix ms.
-pub fn sync_once(api: &crate::api::Api, st: &mut State, local: &Value, now: u64) -> Result<Outcome, crate::error::CoreError> {
-	let key = st.code.as_deref().and_then(SyncKey::parse).ok_or_else(|| crate::error::CoreError::from("Sync isn't set up on this device"))?;
-	let path = format!("/api/sync/{}", key.vault_id());
-	let auth = key.auth();
+fn request(api: &Api, method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+	let agent = api.http();
+	let req = match method {
+		"GET" => agent.get(url),
+		"PUT" => agent.put(url),
+		"DELETE" => agent.delete(url),
+		_ => return Err("Unsupported sync request".into()),
+	};
+	let req = req.set("Authorization", &format!("Bearer {auth}")).set("Cache-Control", "no-store").timeout(std::time::Duration::from_secs(60));
+	let result = match body {
+		Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
+		None => req.call(),
+	};
+	match result {
+		Ok(r) => {
+			let status = r.status();
+			Ok((status, r.into_json().unwrap_or(Value::Null)))
+		}
+		Err(ureq::Error::Status(status, r)) => Ok((status, r.into_json().unwrap_or(Value::Null))),
+		Err(_) => Err("Can't reach BetterYTS. Check your connection.".into()),
+	}
+}
+
+fn failure(status: u16, body: &Value, fallback: &str) -> String {
+	if let Some(message) = body.pointer("/error/message").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+		return message.to_string();
+	}
+	match status {
+		403 => "That sync code belongs to another library. Use the code the other device shows.".into(),
+		413 => "That library is too big to sync.".into(),
+		429 => "Too many syncs this hour. Try again later.".into(),
+		401 => "The sync server refused this code.".into(),
+		_ => format!("{fallback} (HTTP {status})"),
+	}
+}
+
+/// One sync of `local` (a backup object from [`backup::export`]) against the vault: merge the
+/// ledgers, rebuild the library from the winners, and upload when the vault is behind.
+pub fn sync_once(api: &Api, state: &mut SyncState, local: &Value, now_ms: u64) -> Result<Outcome, String> {
+	let key = state.code.as_deref().and_then(parse_code).ok_or_else(|| "Sync isn't set up on this device".to_string())?;
+	let url = format!("{}/api/sync/{}", api.base().trim_end_matches('/'), vault_id(&key));
+	let auth = auth_of(&key);
 	let mine = items(local);
-	update_ledger(&mut st.ledger, &st.snapshot, &mine, now);
+	let mut ledger = std::mem::take(&mut state.ledger);
+	update_ledger(&mut ledger, &state.snapshot, &mine, now_ms);
+
 	for _ in 0..3 {
-		let (remote_version, remote_backup, remote_ledger) = match api.request_auth("GET", &path, &auth, None) {
-			Ok(v) => {
-				let plain = key.decrypt(s(&v, "iv"), s(&v, "data"))?;
-				let payload: Value = serde_json::from_slice(&plain).map_err(|_| crate::error::CoreError::from("The synced library is damaged"))?;
-				if s(&payload, "format") != FORMAT {
-					return Err("The synced library is from a newer version; update the app".into());
+		let (status, body) = request(api, "GET", &url, &auth, None)?;
+		let (remote_version, remote_backup, remote_ledger) = match status {
+			200 => {
+				let data = body.get("data").cloned().unwrap_or(Value::Null);
+				let iv = data.get("iv").and_then(Value::as_str).ok_or("The sync server sent something unexpected")?;
+				let ciphertext = data.get("data").and_then(Value::as_str).ok_or("The sync server sent something unexpected")?;
+				if ciphertext.len() > MAX_CIPHERTEXT {
+					return Err("That sync vault is too big to read".into());
 				}
-				let ledger: Ledger = serde_json::from_value(payload.get("ledger").cloned().unwrap_or(json!({}))).unwrap_or_default();
-				(v.get("version").and_then(Value::as_u64).unwrap_or(0), payload.get("backup").cloned().unwrap_or(json!({})), ledger)
+				let plain = decrypt(&key, iv, ciphertext)?;
+				let payload: Value = serde_json::from_str(&plain).map_err(|_| "The synced library couldn't be read; try again from the other device".to_string())?;
+				if payload.get("format").and_then(Value::as_str) != Some(FORMAT) {
+					return Err("The synced library is from a newer version of BetterYTS; update the app".into());
+				}
+				let ledger: Ledger = match payload.get("ledger") {
+					Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+					None => Ledger::new(),
+				};
+				(data.get("version").and_then(Value::as_u64).unwrap_or(0), payload.get("backup").cloned().unwrap_or_else(|| json!({})), ledger)
 			}
-			Err(e) if e.code == crate::error::code::NOT_FOUND => (0, json!({}), Ledger::new()),
-			Err(e) => return Err(e),
+			404 => (0, json!({}), Ledger::new()),
+			_ => return Err(failure(status, &body, "Sync failed")),
 		};
-		let mut merged_ledger = merge_ledgers(&st.ledger, &remote_ledger);
-		prune(&mut merged_ledger, now);
-		let merged = compose(&merged_ledger, local, &remote_backup);
-		let merged_items = items(&merged);
-		let changed = merged_items.iter().map(|(k, (h, _))| (k, h)).ne(mine.iter().map(|(k, (h, _))| (k, h))) || merged.pointer("/library/history") != local.pointer("/library/history");
-		let needs_upload = remote_version == 0 || merged_ledger != remote_ledger;
+
+		let mut merged = merge_ledgers(&ledger, &remote_ledger);
+		prune(&mut merged, now_ms);
+		let result = compose(&merged, local, &remote_backup);
+		let merged_items = items(&result);
+		let signature = |m: &Items| -> Vec<String> { m.iter().map(|(k, (h, _))| format!("{k}={h}")).collect() };
+		let changed = signature(&merged_items) != signature(&mine);
+
 		let mut version = remote_version;
-		if needs_upload {
-			let payload = json!({ "format": FORMAT, "version": 1, "backup": merged, "ledger": merged_ledger });
-			let (iv, data) = key.encrypt(payload.to_string().as_bytes())?;
-			match api.request_auth("PUT", &path, &auth, Some(&json!({ "iv": iv, "data": data, "baseVersion": remote_version }))) {
-				Ok(v) => version = v.get("version").and_then(Value::as_u64).unwrap_or(remote_version + 1),
-				Err(e) if e.code == "CONFLICT" => continue,
-				Err(e) => return Err(e),
+		let uploaded = remote_version == 0 || merged != remote_ledger;
+		if uploaded {
+			// Listening history is stripped from the upload, on a copy so this device keeps its own.
+			let mut upload = result.clone();
+			if let Some(lib) = upload.get_mut("library").and_then(Value::as_object_mut) {
+				lib.remove("history");
+			}
+			let payload = json!({ "format": FORMAT, "version": 1, "backup": upload, "ledger": merged.clone() });
+			let (iv, data) = encrypt(&key, &payload.to_string())?;
+			if data.len() > MAX_CIPHERTEXT {
+				return Err("That library is too big to sync".into());
+			}
+			let (status, body) = request(api, "PUT", &url, &auth, Some(&json!({ "iv": iv, "data": data, "baseVersion": remote_version })))?;
+			match status {
+				200 => version = body.pointer("/data/version").and_then(Value::as_u64).unwrap_or(remote_version + 1),
+				409 => {
+					// Another device wrote first: merge its version and try again.
+					ledger = merged.clone();
+					continue;
+				}
+				_ => return Err(failure(status, &body, "Couldn't save to the sync vault")),
 			}
 		}
-		st.version = version;
-		st.ledger = merged_ledger;
-		st.snapshot = merged_items.into_iter().map(|(k, (h, _))| (k, h)).collect();
-		st.last_sync = now;
-		st.last_error = None;
-		return Ok(Outcome { version, changed, uploaded: needs_upload, merged: changed.then_some(merged) });
+
+		state.version = version;
+		state.snapshot = merged_items.iter().map(|(k, (h, _))| (k.clone(), h.clone())).collect();
+		state.ledger = merged;
+		state.last_sync = Some(now_ms);
+		state.last_error = None;
+		return Ok(Outcome { changed, version, merged: result, uploaded });
 	}
 	Err("Other devices kept syncing at the same time; try again in a moment".into())
+}
+
+/// Erases the vault (both devices keep their local library).
+pub fn erase(api: &Api, state: &mut SyncState) -> Result<(), String> {
+	let Some(key) = state.code.as_deref().and_then(parse_code) else { return Ok(()) };
+	let url = format!("{}/api/sync/{}", api.base().trim_end_matches('/'), vault_id(&key));
+	let (status, body) = request(api, "DELETE", &url, &auth_of(&key), None)?;
+	if status == 200 || status == 404 {
+		state.version = 0;
+		state.snapshot.clear();
+		state.ledger.clear();
+		state.last_sync = None;
+		state.last_error = None;
+		return Ok(());
+	}
+	Err(failure(status, &body, "Couldn't erase the sync vault"))
+}
+
+/// Applies a merged backup: the synced sections become exactly what the merge decided, so
+/// removals on another device reach this one. Play statistics, pins and the queue stay.
+pub fn apply(merged: &Value, store: &mut Store, settings: &mut Settings) -> Result<(), String> {
+	backup::import_with(&merged.to_string(), store, settings, Mode::Sync)?;
+	Ok(())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::io::{Read, Write};
+	use std::net::TcpListener;
+	use std::sync::{Arc, Mutex};
 
-	fn v(id: &str) -> Value {
+	const SEVENS: [u8; 32] = [7u8; 32];
+
+	fn t(id: &str) -> Value {
 		json!({ "id": id, "title": id, "channel": "A" })
 	}
-	fn backup(favs: &[&str], pls: &[(&str, &str, &[&str])]) -> Value {
-		json!({
-			"format": "betteryts-backup", "version": 1,
+
+	fn track(id: &str) -> crate::model::Track {
+		serde_json::from_value(json!({ "id": id, "title": id, "artist": "A" })).unwrap()
+	}
+
+	fn backup(favorites: Vec<Value>, playlists: Vec<Value>) -> Value {
+		json!({ "format": "betteryts-backup", "version": 1,
 			"settings": { "hiddenChannels": "", "hiddenWords": "", "skip": { "sponsor": true } },
-			"library": {
-				"favorites": favs.iter().map(|f| v(f)).collect::<Vec<_>>(),
-				"playlists": pls.iter().map(|(id, name, items)| json!({ "id": id, "name": name, "items": items.iter().map(|i| v(i)).collect::<Vec<_>>() })).collect::<Vec<_>>(),
-				"subscriptions": [], "history": [], "queue": []
-			}
-		})
-	}
-	fn favs(b: &Value) -> Vec<String> {
-		arr(b, "/library/favorites").iter().map(|x| s(x, "id").to_string()).collect()
+			"library": { "favorites": favorites, "playlists": playlists, "subscriptions": [], "disliked": [], "history": [] } })
 	}
 
 	#[test]
-	fn codes_round_trip_and_derive_separate_secrets() {
-		let k = SyncKey::generate();
-		let code = k.code();
-		assert!(code.starts_with("BTS1-") && code.len() == 5 + 52 + 12);
-		assert_eq!(SyncKey::parse(&code), Some(k.clone()));
-		assert_eq!(SyncKey::parse(&code.to_lowercase().replace('-', " ")), Some(k.clone()), "forgiving input");
-		assert!(SyncKey::parse("BTS1-1234").is_none());
-		assert_eq!(k.vault_id().len(), 32);
-		assert_ne!(&k.auth()[..32], k.vault_id(), "id and auth are different derivations");
-		let (iv, data) = k.encrypt(b"hello").unwrap();
-		assert_eq!(k.decrypt(&iv, &data).unwrap(), b"hello");
-		assert!(SyncKey::generate().decrypt(&iv, &data).is_err(), "another key can't read it");
-	}
-
-	/// Fixed vectors: web/sync.js must produce exactly these (the same test is in the website repo).
-	#[test]
-	fn cross_implementation_vectors() {
-		let k = SyncKey([7u8; 32]);
-		assert_eq!(k.code(), "BTS1-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G");
+	fn fixed_vectors_match_the_website() {
+		assert_eq!(code_of(&SEVENS), "BTS1-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G-E1R7-0W3G");
+		assert_eq!(parse_code(&code_of(&SEVENS)), Some(SEVENS));
+		assert_eq!(parse_code("bts1 0w3g e1r7 0w3g e1r7 0w3g e1r7 0w3g e1r7 0w3g e1r7 0w3g e1r7 0w3g"), Some(SEVENS), "forgiving input");
+		assert_eq!(parse_code("BTS1-1234"), None);
+		assert_eq!(vault_id(&SEVENS), "b0d631bf62a827a8f44dcdfce33b8177");
+		assert_eq!(auth_of(&SEVENS), "7f5f4308e30827dc7bb18657ef48ee9b779115e2aff5efb0b9c8eec47ed7629a");
 		assert_eq!(fnv("hello"), "4f9f2cab");
-		assert_eq!(k.vault_id(), "b0d631bf62a827a8f44dcdfce33b8177");
-		assert_eq!(k.auth(), "7f5f4308e30827dc7bb18657ef48ee9b779115e2aff5efb0b9c8eec47ed7629a");
-		let b = backup(&["aaaaaaaaaaa"], &[("p1", "Road trip", &["aaaaaaaaaaa", "bbbbbbbbbbb"])]);
-		assert_eq!(items(&b)["p:p1"].0, fnv("Road trip\naaaaaaaaaaa,bbbbbbbbbbb"));
-		assert_eq!(items(&b)["settings"].0, fnv("||sponsor"));
 	}
 
 	#[test]
-	fn removals_propagate_and_newest_change_wins() {
-		// Phone and website both start from the same synced library.
-		let base = backup(&["a", "b"], &[("p1", "Mix", &["a"])]);
-		let snap: HashMap<String, String> = items(&base).into_iter().map(|(k, (h, _))| (k, h)).collect();
-		let mut ledger_a: Ledger = Ledger::new();
-		update_ledger(&mut ledger_a, &HashMap::new(), &items(&base), 1);
-		let mut ledger_b = ledger_a.clone();
-
-		// Phone (A) unlikes "b" at t=10; website (B) likes "c" and renames the playlist at t=20.
-		let a_now = backup(&["a"], &[("p1", "Mix", &["a"])]);
-		update_ledger(&mut ledger_a, &snap, &items(&a_now), 10);
-		let b_now = backup(&["c", "a", "b"], &[("p1", "Party", &["a"])]);
-		update_ledger(&mut ledger_b, &snap, &items(&b_now), 20);
-
-		let m = merge_ledgers(&ledger_a, &ledger_b);
-		assert_eq!(merge_ledgers(&ledger_b, &ledger_a), m, "merge order doesn't matter");
-		let merged = compose(&m, &a_now, &b_now);
-		let mut f = favs(&merged);
-		f.sort();
-		assert_eq!(f, ["a", "c"], "b's removal and c's like both survive");
-		assert_eq!(s(&arr(&merged, "/library/playlists")[0], "name"), "Party", "the newer playlist edit wins");
-
-		// A later re-like beats the old removal.
-		let mut l2 = m.clone();
-		l2.insert("f:b".into(), Entry(30, Some("1".into())));
-		let again = compose(&l2, &a_now, &b_now);
-		assert!(favs(&again).contains(&"b".to_string()));
-		prune(&mut l2, 30 + TOMBSTONE_MS);
-		assert!(l2.values().all(|e| e.1.is_some()), "old removals are forgotten");
+	fn reads_ciphertext_the_website_made_and_back() {
+		// Ciphertext the website stores for the all-sevens key (test/sync-client.test.ts).
+		let plain = decrypt(&SEVENS, "eD8Uq7WeFxWw4mdH", "gvVU6w0s+iCYhegqGp/cR/ub9KLbRJnZRDNvmzaTYNBVDcls8TROfGQveIFZPsvGy36O07+JLA==").unwrap();
+		assert_eq!(plain, "{\"format\":\"betteryts-sync\",\"version\":1}");
+		let (iv, data) = encrypt(&SEVENS, "round trip").unwrap();
+		assert_eq!(decrypt(&SEVENS, &iv, &data).unwrap(), "round trip");
+		assert!(decrypt(&new_key(), &iv, &data).is_err(), "another key can't read it");
 	}
 
 	#[test]
-	fn history_unions_and_settings_follow_the_latest_change() {
-		let mut a = backup(&[], &[]);
-		a["library"]["history"] = json!([{ "id": "x", "at": 5 }, { "id": "y", "at": 1 }]);
-		let mut b = backup(&[], &[]);
-		b["library"]["history"] = json!([{ "id": "y", "at": 9 }]);
-		b["settings"]["hiddenWords"] = json!("nightcore");
-		let mut la = Ledger::new();
-		update_ledger(&mut la, &HashMap::new(), &items(&a), 1);
-		let mut lb = Ledger::new();
-		update_ledger(&mut lb, &HashMap::new(), &items(&b), 2);
-		let merged = compose(&merge_ledgers(&la, &lb), &a, &b);
-		let ids: Vec<&str> = arr(&merged, "/library/history").iter().map(|h| s(h, "id")).collect();
-		assert_eq!(ids, ["y", "x"]);
-		assert_eq!(merged["settings"]["hiddenWords"], "nightcore");
+	fn item_hashes_match_the_website() {
+		let b = json!({
+			"settings": { "hiddenChannels": "", "hiddenWords": "", "skip": { "sponsor": true } },
+			"library": { "playlists": [{ "id": "p1", "name": "Road trip", "items": [t("aaaaaaaaaaa"), t("bbbbbbbbbbb")] }] }
+		});
+		let m = items(&b);
+		assert_eq!(m["p:p1"].0, fnv("Road trip\naaaaaaaaaaa,bbbbbbbbbbb"));
+		assert_eq!(m["settings"].0, fnv("||sponsor"));
+	}
+
+	#[test]
+	fn ledger_merge_prefers_the_newer_change() {
+		let mut a = Ledger::new();
+		let mut b = Ledger::new();
+		a.insert("f:one".into(), (100, Some("1".into())));
+		b.insert("f:one".into(), (200, None));
+		a.insert("f:two".into(), (300, None));
+		assert_eq!(merge_ledgers(&a, &b)["f:one"], (200, None), "the later removal wins");
+		assert_eq!(merge_ledgers(&a, &b)["f:two"], (300, None), "and is known to the other side");
+		assert_eq!(merge_ledgers(&b, &a)["f:one"], (200, None), "both sides pick the same winner");
+		// A tie goes to what still exists, then to the larger hash.
+		a.insert("f:three".into(), (400, None));
+		b.insert("f:three".into(), (400, Some("1".into())));
+		assert_eq!(merge_ledgers(&a, &b)["f:three"].1.as_deref(), Some("1"));
+	}
+
+	#[test]
+	fn prune_forgets_old_removals_only() {
+		let mut l = Ledger::new();
+		l.insert("f:gone".into(), (0, None));
+		l.insert("f:here".into(), (0, Some("1".into())));
+		prune(&mut l, TOMBSTONE_MS + 1);
+		assert!(!l.contains_key("f:gone"));
+		assert!(l.contains_key("f:here"), "present items are never pruned");
+	}
+
+	#[test]
+	fn compose_rebuilds_the_library_from_the_winners() {
+		let local = backup(vec![t("a"), t("b")], vec![]);
+		let mine = items(&local);
+		let mut ledger = Ledger::new();
+		update_ledger(&mut ledger, &Snapshot::new(), &mine, 1000);
+		let out = compose(&ledger, &local, &Value::Null);
+		assert_eq!(out["library"]["favorites"].as_array().unwrap().len(), 2);
+		assert_eq!(out["library"]["disliked"].as_array().unwrap().len(), 0);
+		// A removal recorded later drops the song, and it comes from the remote side if needed.
+		ledger.insert("f:b".into(), (2000, None));
+		let out = compose(&ledger, &local, &Value::Null);
+		let ids: Vec<&str> = out["library"]["favorites"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+		assert_eq!(ids, ["a"]);
+		let remote = backup(vec![t("c")], vec![json!({ "id": "p9", "name": "Theirs", "items": [t("c")] })]);
+		ledger.insert("p:p9".into(), (1500, Some(fnv("Theirs\nc"))));
+		ledger.insert("f:c".into(), (1500, Some("1".into())));
+		let out = compose(&ledger, &local, &remote);
+		assert_eq!(out["library"]["favorites"].as_array().unwrap().len(), 2, "a and c");
+		assert_eq!(out["library"]["playlists"][0]["name"], "Theirs", "a playlist from the other device");
+		// Listening history is per device: the local entries survive and the remote ones are ignored.
+		let mut local_h = backup(vec![t("a")], vec![]);
+		local_h["library"]["history"] = json!([{ "id": "a", "title": "a", "channel": "A", "at": 5 }]);
+		let mut remote_h = backup(vec![t("z")], vec![]);
+		remote_h["library"]["history"] = json!([{ "id": "z", "title": "z", "channel": "A", "at": 9 }]);
+		let out = compose(&Ledger::new(), &local_h, &remote_h);
+		let ids: Vec<&str> = out["library"]["history"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();
+		assert_eq!(ids, ["a"], "history is neither merged nor dropped");
+	}
+
+	/// A fake vault: GET/PUT with the same versioning rules as the website's SyncVault.
+	struct Vault {
+		version: u64,
+		iv: String,
+		data: String,
+		/// Pretend another device wrote between our GET and PUT, this many times.
+		conflicts: i32,
+	}
+
+	fn serve(vault: Arc<Mutex<Vault>>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let base = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut s) = stream else { continue };
+				let mut raw = Vec::new();
+				let mut buf = [0u8; 4096];
+				while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+					let Ok(n) = s.read(&mut buf) else { break };
+					if n == 0 {
+						break;
+					}
+					raw.extend_from_slice(&buf[..n]);
+				}
+				let head = String::from_utf8_lossy(&raw).to_string();
+				let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+				let start = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(raw.len());
+				while raw.len() < start + len {
+					let Ok(n) = s.read(&mut buf) else { break };
+					if n == 0 {
+						break;
+					}
+					raw.extend_from_slice(&buf[..n]);
+				}
+				let body: Value = serde_json::from_slice(&raw[start..(start + len).min(raw.len())]).unwrap_or(Value::Null);
+				let method = head.split_whitespace().next().unwrap_or("GET").to_string();
+				let vault = vault.lock().unwrap();
+				let (status, reply) = if method == "GET" {
+					if vault.version == 0 {
+						(404, json!({ "ok": false, "error": { "code": "NOT_FOUND", "message": "Nothing synced yet" } }))
+					} else {
+						(200, json!({ "ok": true, "data": { "version": vault.version, "updatedAt": 1, "iv": vault.iv, "data": vault.data } }))
+					}
+				} else if method == "PUT" {
+					let base = body.get("baseVersion").and_then(Value::as_u64).unwrap_or(0);
+					if vault.conflicts > 0 {
+						let mut vault = vault;
+						vault.conflicts -= 1;
+						vault.version += 1;
+						(409, json!({ "ok": false, "error": { "code": "CONFLICT", "message": "Another device synced first; merge and try again", "version": vault.version } }))
+					} else if base != vault.version {
+						(409, json!({ "ok": false, "error": { "code": "CONFLICT", "message": "Another device synced first; merge and try again", "version": vault.version } }))
+					} else {
+						let mut vault = vault;
+						vault.version += 1;
+						vault.iv = body.get("iv").and_then(Value::as_str).unwrap_or("").to_string();
+						vault.data = body.get("data").and_then(Value::as_str).unwrap_or("").to_string();
+						(200, json!({ "ok": true, "data": { "version": vault.version, "updatedAt": 2 } }))
+					}
+				} else {
+					(405, json!({ "ok": false, "error": { "code": "METHOD_NOT_ALLOWED", "message": "Use GET, PUT or DELETE" } }))
+				};
+				let text = reply.to_string();
+				let _ = write!(s, "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+			}
+		});
+		base
+	}
+
+	#[test]
+	fn two_devices_converge_removals_included() {
+		let vault = Arc::new(Mutex::new(Vault { version: 0, iv: String::new(), data: String::new(), conflicts: 0 }));
+		let base = serve(vault.clone());
+		let api = Api::new(&base);
+		let code = code_of(&new_key());
+		let mut a = SyncState::default();
+		a.set_code(&code).unwrap();
+		let mut b = SyncState::default();
+		b.set_code(&code).unwrap();
+
+		let mut lib_a = backup(vec![t("a"), t("b")], vec![]);
+		lib_a["library"]["history"] = json!([{ "id": "a", "title": "a", "channel": "A", "at": 900 }]);
+		let first = sync_once(&api, &mut a, &lib_a, 1000).unwrap();
+		assert_eq!((first.version, first.changed), (1, false), "the first upload changes nothing locally");
+
+		let lib_b = backup(vec![], vec![json!({ "id": "p1", "name": "Mix", "items": [t("a")] })]);
+		let second = sync_once(&api, &mut b, &lib_b, 2000).unwrap();
+		assert!(second.changed);
+		let mut ids: Vec<&str> = second.merged["library"]["favorites"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+		ids.sort();
+		assert_eq!(ids, ["a", "b"], "B gets A's likes");
+		assert_eq!(second.merged["library"]["playlists"].as_array().unwrap().len(), 1);
+
+		// A learns what B added before it removes "b", exactly like the website's own test.
+		sync_once(&api, &mut a, &second.merged, 3000).unwrap();
+		let mut lib_a2 = second.merged.clone();
+		lib_a2["library"]["favorites"] = json!([t("a")]);
+		sync_once(&api, &mut a, &lib_a2, 4000).unwrap();
+		let third = sync_once(&api, &mut b, &second.merged, 5000).unwrap();
+		let ids: Vec<&str> = third.merged["library"]["favorites"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+		assert_eq!(ids, ["a"], "the removal reached B");
+
+		// The vault only ever holds ciphertext with B's added playlist.
+		let stored = vault.lock().unwrap().data.clone();
+		assert!(!stored.contains("Mix"), "the server sees no plaintext");
+		assert!(stored.len() > 20);
+		// ... and the played history stays on the device, even though A has some.
+		let key = parse_code(&code).unwrap();
+		let iv = vault.lock().unwrap().iv.clone();
+		let plain: Value = serde_json::from_str(&decrypt(&key, &iv, &stored).unwrap()).unwrap();
+		assert!(plain["backup"]["library"].get("history").is_none(), "history is not uploaded");
+	}
+
+	#[test]
+	fn a_stale_write_is_retried_after_the_other_device_syncs() {
+		let vault = Arc::new(Mutex::new(Vault { version: 0, iv: String::new(), data: String::new(), conflicts: 0 }));
+		let base = serve(vault.clone());
+		let api = Api::new(&base);
+		let code = code_of(&new_key());
+		let mut a = SyncState::default();
+		a.set_code(&code).unwrap();
+		let mut b = SyncState::default();
+		b.set_code(&code).unwrap();
+		sync_once(&api, &mut a, &backup(vec![t("a")], vec![]), 1000).unwrap();
+		// Another device writes between our GET and our PUT: the sync must merge and try again.
+		vault.lock().unwrap().conflicts = 1;
+		let both = backup(vec![t("a"), t("b")], vec![]);
+		let out = sync_once(&api, &mut b, &both, 3000).unwrap();
+		assert_eq!(out.merged["library"]["favorites"].as_array().unwrap().len(), 2);
+		assert_eq!(out.version, vault.lock().unwrap().version, "the retry landed on the newest version");
+	}
+
+	#[test]
+	fn apply_replaces_the_synced_sections_and_drops_removals() {
+		let mut store = Store::in_memory();
+		let mut settings = Settings::default();
+		store.lib.toggle_favorite(track("ooooooooooo"));
+		store.lib.add_history(track("local:42"), 17);
+		store.lib.toggle_dislike(track("hhhhhhhhhhh"));
+		store.lib.create_playlist("Gone", vec![track("ooooooooooo")]);
+		settings.set_hidden(&["Hidden".into()], &[]);
+		let merged = json!({
+			"format": "betteryts-backup", "version": 1,
+			"settings": { "hiddenChannels": "Only this", "hiddenWords": "", "skip": { "sponsor": true } },
+			"library": { "favorites": [t("nnnnnnnnnnn")], "disliked": [t("hhhhhhhhhhh")], "playlists": [], "subscriptions": [], "history": [] },
+		});
+		apply(&merged, &mut store, &mut settings).unwrap();
+		assert_eq!(store.lib.favorites.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["nnnnnnnnnnn"]);
+		assert!(store.lib.is_disliked("hhhhhhhhhhh"));
+		assert!(store.lib.playlists.is_empty(), "a playlist the merge dropped is gone");
+		assert_eq!(store.lib.history[0].track.id, "local:42", "applying sync keeps device history");
+		assert_eq!(settings.hidden_channels, ["Only this"]);
+		assert_eq!(settings.sponsor_categories, ["sponsor"]);
+	}
+
+	#[test]
+	fn a_new_code_starts_a_fresh_vault() {
+		let mut s = SyncState::default();
+		let code = s.set_code("bts1-1234").unwrap_err();
+		assert!(code.contains("sync code"));
+		let good = s.set_code(&code_of(&SEVENS)).unwrap();
+		assert_eq!(good, code_of(&SEVENS), "stored in a canonical form");
+		s.version = 7;
+		s.snapshot.insert("f:a".into(), "1".into());
+		s.set_code(&code_of(&new_key())).unwrap();
+		assert_eq!((s.version, s.snapshot.len(), s.ledger.len()), (0, 0, 0));
 	}
 }
-

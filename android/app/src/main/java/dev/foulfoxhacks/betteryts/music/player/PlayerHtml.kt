@@ -12,7 +12,10 @@ object PlayerHtml {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  #p { position: absolute; inset: 0; width: 100%; height: 100%; }
+  /* fixed, not absolute: the page loads before the WebView is placed on screen, and its layout
+     height (and vh) stays 0 there, so a 100%-tall player was 0 px tall: sound, but no video.
+     Fixed sizes to the window, which tracks the WebView's real size. */
+  #p { position: fixed; inset: 0; width: 100%; height: 100%; }
 </style>
 </head>
 <body>

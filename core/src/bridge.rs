@@ -16,7 +16,7 @@ use crate::model::{Artist, Track};
 use crate::queue::Queue;
 use crate::plugins::SettingsStore;
 use crate::stations::{Station, StationStore};
-use crate::{google, links, plugins, queue, radio};
+use crate::{google, links, plugins, radio};
 
 struct State {
 	api: Api,
@@ -24,6 +24,7 @@ struct State {
 	store: Store,
 	settings: SettingsStore,
 	stations: StationStore,
+	sync: crate::sync::SyncStore,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -40,7 +41,7 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> Result<R, CoreError>) -> Result<R, CoreError> {
 	let mut guard = state();
-	let s = guard.get_or_insert_with(|| State { api: Api::new(DEFAULT_BASE), queue: Queue::default(), store: Store::in_memory(), settings: SettingsStore::in_memory(), stations: StationStore::in_memory() });
+	let s = guard.get_or_insert_with(|| State { api: Api::new(DEFAULT_BASE), queue: Queue::default(), store: Store::in_memory(), settings: SettingsStore::in_memory(), stations: StationStore::in_memory(), sync: crate::sync::SyncStore::in_memory() });
 	f(s)
 }
 
@@ -76,6 +77,8 @@ fn library_view(lib: &crate::library::Library) -> Result<Value, CoreError> {
 		o.remove("stats");
 		o.remove("listening");
 		o.remove("features");
+		o.remove("queues");
+		o.remove("queueStamp");
 	}
 	Ok(v)
 }
@@ -125,34 +128,6 @@ fn station_step(station: Station, step: impl FnOnce(&mut Station, &crate::statio
 	})
 }
 
-/// One sync round: export (under the lock), merge over the network (without it), apply the result.
-fn run_sync() -> Result<Value, CoreError> {
-	let dir = data_dir();
-	let mut st = crate::sync::load(&dir);
-	let (api, local) = with_state(|s| Ok((s.api.clone(), crate::backup::export_with_queue(&s.store.lib, &s.settings.settings, env!("CARGO_PKG_VERSION"), Store::now(), &s.queue.view().tracks))))?;
-	let result = crate::sync::sync_once(&api, &mut st, &local, Store::now());
-	match result {
-		Ok(out) => {
-			if let Some(merged) = &out.merged {
-				with_state(|s| {
-					crate::backup::import_with(&merged.to_string(), &mut s.store, &mut s.settings.settings, crate::backup::Mode::Sync)?;
-					s.store.save()?;
-					s.settings.save()?;
-					Ok(())
-				})?;
-			}
-			crate::sync::save(&dir, &st)?;
-			let lib = with_state(|s| library_view(&s.store.lib))?;
-			Ok(json!({ "version": out.version, "changed": out.changed, "uploaded": out.uploaded, "lastSync": st.last_sync, "library": lib }))
-		}
-		Err(e) => {
-			st.last_error = Some(e.message.clone());
-			let _ = crate::sync::save(&dir, &st);
-			Err(e)
-		}
-	}
-}
-
 fn stations_view(s: &State) -> Result<Value, CoreError> {
 	let all = &s.stations.stations;
 	let v = |list: &[Station]| list.iter().map(|x| crate::stations::view(x, all)).collect::<Vec<_>>();
@@ -161,6 +136,20 @@ fn stations_view(s: &State) -> Result<Value, CoreError> {
 		"saved": to_value(v(&all.saved))?,
 		"recent": to_value(v(&all.recent))?,
 	}))
+}
+
+/// Keeps the current queue in "Previous queues" before it's replaced or cleared.
+/// A failed write puts the list back, so memory never holds what the disk doesn't.
+fn remember_queue(s: &mut State) -> Result<(), CoreError> {
+	let before = s.store.lib.queues.clone();
+	let v = s.queue.view();
+	if s.store.lib.remember_queue(v.tracks, v.position.max(0) as usize, Store::now()) {
+		if let Err(e) = s.store.save() {
+			s.store.lib.queues = before;
+			return Err(e.into());
+		}
+	}
+	Ok(())
 }
 
 fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
@@ -173,7 +162,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			let queue = guard.take().map(|s| s.queue).unwrap_or_default();
 			let mut api = Api::new(&base);
 			api.region = opt_str(a, "region").unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect::<String>().to_uppercase();
-			*guard = Some(State { api, queue, store: Store::open(Path::new(&dir)), settings: SettingsStore::open(Path::new(&dir)), stations: StationStore::open(Path::new(&dir)) });
+			*guard = Some(State { api, queue, store: Store::open(Path::new(&dir)), settings: SettingsStore::open(Path::new(&dir)), stations: StationStore::open(Path::new(&dir)), sync: crate::sync::SyncStore::open(Path::new(&dir)) });
 			Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "baseUrl": base }))
 		}
 
@@ -313,7 +302,14 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			let tracks: Vec<Track> = arg(a, "tracks")?;
 			let start: usize = arg::<Option<usize>>(a, "start")?.unwrap_or(0);
 			let shuffle: bool = arg::<Option<bool>>(a, "shuffle")?.unwrap_or(false);
-			queue_op(|q| q.set(tracks, start, shuffle))
+			let remember = arg::<Option<bool>>(a, "remember")?.unwrap_or(false);
+			with_state(|s| {
+				if remember {
+					remember_queue(s)?;
+				}
+				s.queue.set(tracks, start, shuffle);
+				to_value(s.queue.view())
+			})
 		}
 		"queue.next" => {
 			let user = arg::<Option<bool>>(a, "user")?.unwrap_or(true);
@@ -369,7 +365,47 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"queue.repeat" => queue_op(|q| {
 			q.cycle_repeat();
 		}),
-		"queue.clear" => queue_op(queue::Queue::clear),
+		"queue.clear" => {
+			let remember = arg::<Option<bool>>(a, "remember")?.unwrap_or(false);
+			with_state(|s| {
+				if remember {
+					remember_queue(s)?;
+				}
+				s.queue.clear();
+				to_value(s.queue.view())
+			})
+		}
+		"queue.dedupe" => with_state(|s| {
+			let removed = s.queue.dedupe();
+			let mut v = to_value(s.queue.view())?;
+			v["removed"] = json!(removed);
+			Ok(v)
+		}),
+		// Previous queues: summaries only, so the reply stays small.
+		"queue.history" => with_state(|s| {
+			let list: Vec<Value> = s.store.lib.queues.iter().map(|q| json!({ "savedAt": q.saved_at, "count": q.tracks.len(), "current": q.tracks.get(q.position), "tracks": q.tracks.iter().take(4).collect::<Vec<_>>() })).collect();
+			Ok(json!(list))
+		}),
+		// Plays a previous queue again; the queue it replaces is kept, so this can be undone.
+		"queue.restore" => {
+			// `savedAt` names the entry, so a list that changed since it was shown can't restore the wrong one.
+			let (index, saved_at): (usize, u64) = (arg(a, "index")?, arg(a, "savedAt")?);
+			with_state(|s| {
+				if s.store.lib.queues.get(index).map(|q| q.saved_at) != Some(saved_at) {
+					return Err(CoreError::invalid("That queue isn't saved anymore"));
+				}
+				let before = s.store.lib.queues.clone();
+				let saved = s.store.lib.queues.remove(index);
+				let v = s.queue.view();
+				s.store.lib.remember_queue(v.tracks, v.position.max(0) as usize, Store::now());
+				if let Err(e) = s.store.save() {
+					s.store.lib.queues = before;
+					return Err(e.into());
+				}
+				s.queue.set(saved.tracks, saved.position, false);
+				to_value(s.queue.view())
+			})
+		}
 
 		// ---- library ----
 		"library.get" => with_state(|s| library_view(&s.store.lib)),
@@ -382,18 +418,44 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			// The phone's local hour and day, for insights; the core doesn't know the time zone.
 			let hour: Option<u32> = arg(a, "hour")?;
 			let day: Option<u32> = arg(a, "day")?;
+			// `count: false`: the app had stats switched off when the song started (history still keeps it).
+			let count = arg::<Option<bool>>(a, "count")?.unwrap_or(true);
 			let now = Store::now();
 			library_op(|l| {
-				l.record_play(&t, now, hour, day);
+				if count {
+					l.record_play(&t, now, hour, day);
+				}
 				l.add_history(t, now)
 			})
 		}
 		"library.listened" => {
 			let (id, seconds): (String, u64) = (arg(a, "id")?, arg(a, "seconds")?);
+			let day: Option<u32> = arg(a, "day")?;
 			with_state(|s| {
-				s.store.lib.add_listened(&id, seconds);
+				s.store.lib.add_listened(&id, seconds, day);
 				s.store.save()?;
 				Ok(Value::Null)
+			})
+		}
+		"library.skipped" => {
+			let (id, day): (String, Option<u32>) = (arg(a, "id")?, arg(a, "day")?);
+			with_state(|s| {
+				s.store.lib.record_skip(&id, day);
+				s.store.save()?;
+				Ok(Value::Null)
+			})
+		}
+		"library.statsOff" => {
+			let off: bool = arg(a, "off")?;
+			// A failed save puts the switch back, so memory never disagrees with the disk.
+			with_state(|s| {
+				let before = s.store.lib.stats_off;
+				s.store.lib.stats_off = off;
+				if let Err(e) = s.store.save() {
+					s.store.lib.stats_off = before;
+					return Err(e.into());
+				}
+				Ok(json!({ "result": off, "library": library_view(&s.store.lib)? }))
 			})
 		}
 		"library.clearHistory" => library_op(|l| l.history.clear()),
@@ -442,6 +504,10 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 
 		// ---- smart playlists and insights (worked out on the phone) ----
+		"library.sort" => {
+			let (tracks, sort): (Vec<Track>, crate::smart::Sort) = (arg(a, "tracks")?, arg(a, "sort")?);
+			with_state(|s| to_value(crate::smart::sort_tracks(&s.store.lib, &tracks, sort)))
+		}
 		"smart.list" => with_state(|s| to_value(crate::smart::list(&s.store.lib, Store::now()))),
 		"smart.tracks" => {
 			let rule: Option<crate::smart::Rule> = arg(a, "rule")?;
@@ -684,6 +750,78 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 		"share.clean" => Ok(json!(links::clean_share(&arg::<String>(a, "text")?))),
 
+		// ---- BetterYTS Sync: end-to-end encrypted library sync (sync.rs) ----
+		"sync.get" => with_state(|s| Ok(s.sync.state.view())),
+		"sync.newCode" => with_state(|s| {
+			s.sync.state.set_code(&crate::sync::code_of(&crate::sync::new_key()))?;
+			s.sync.save()?;
+			Ok(s.sync.state.view())
+		}),
+		"sync.setCode" => {
+			let code: String = arg(a, "code")?;
+			with_state(|s| {
+				s.sync.state.set_code(&code)?;
+				s.sync.save()?;
+				Ok(s.sync.state.view())
+			})
+		},
+		"sync.off" => with_state(|s| {
+			let had = s.sync.state.code.take().is_some();
+			s.sync.state = crate::sync::SyncState::default();
+			s.sync.save()?;
+			Ok(json!({ "removed": had }))
+		}),
+		"sync.now" => {
+			let (api, mut state, local, library_before, settings_before) = with_state(|s| {
+				let local = crate::backup::export(&s.store.lib, &s.settings.settings, env!("CARGO_PKG_VERSION"), Store::now());
+				Ok((s.api.clone(), s.sync.state.clone(), local, s.store.lib.clone(), s.settings.settings.clone()))
+			})?;
+			let state_before = state.clone();
+			if state.code.is_none() {
+				return Err(CoreError::invalid("Sync isn't set up on this device".to_string()));
+			}
+			// The round trip happens without the lock, so a slow network never freezes playback.
+			let out = match crate::sync::sync_once(&api, &mut state, &local, Store::now()) {
+				Ok(out) => out,
+				Err(message) => {
+					let _ = with_state(|s| {
+						if s.sync.state == state_before {
+							s.sync.state.last_error = Some(message.clone());
+							s.sync.save()?;
+						}
+						Ok(())
+					});
+					return Err(CoreError::from(message));
+				}
+			};
+			with_state(|s| {
+				if s.sync.state != state_before || s.store.lib != library_before || s.settings.settings != settings_before {
+					return Err(CoreError::from("The library or sync settings changed during sync. Try again."));
+				}
+				if out.changed {
+					crate::sync::apply(&out.merged, &mut s.store, &mut s.settings.settings)?;
+					s.store.save()?;
+					s.settings.save()?;
+				}
+				s.sync.state = state;
+				s.sync.save()?;
+				Ok(json!({ "changed": out.changed, "version": out.version, "uploaded": out.uploaded, "lastSync": s.sync.state.last_sync, "sync": s.sync.state.view(), "library": library_view(&s.store.lib)? }))
+			})
+		}
+		"sync.erase" => {
+			let (api, mut state) = with_state(|s| Ok((s.api.clone(), s.sync.state.clone())))?;
+			let state_before = state.clone();
+			crate::sync::erase(&api, &mut state).map_err(CoreError::from)?;
+			with_state(|s| {
+				if s.sync.state != state_before {
+					return Err(CoreError::from("Sync settings changed while erasing the vault."));
+				}
+				s.sync.state = state;
+				s.sync.save()?;
+				Ok(s.sync.state.view())
+			})
+		}
+
 		// ---- scrobbling (ListenBrainz, opt-in; the token stays in the settings file) ----
 		"scrobble.connect" => {
 			let token: String = arg(a, "token")?;
@@ -716,40 +854,28 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 		"plugin.dislikes" => Ok(plugins::dislikes(&api(), &arg::<String>(a, "id")?)?),
 		"plugin.lyrics" => to_value(plugins::lyrics(&arg::<Track>(a, "track")?)?),
+		"plugin.dearrow" => to_value(plugins::dearrow(&arg::<String>(a, "id")?)?),
 		"plugin.protv" => {
 			let name: String = arg::<Option<String>>(a, "name")?.unwrap_or_default();
 			Ok(Value::String(plugins::protv_playlist(&name, &arg::<Vec<Track>>(a, "tracks")?)))
 		}
 
 		// ---- Encrypted library sync (sync.rs): app ↔ desktop ↔ website ----
-		"sync.status" => {
-			let st = crate::sync::load(&data_dir());
-			Ok(json!({ "enabled": st.code.is_some(), "lastSync": st.last_sync, "version": st.version, "lastError": st.last_error, "items": st.snapshot.len() }))
-		}
-		"sync.code" => Ok(json!(crate::sync::load(&data_dir()).code)),
+		"sync.status" => with_state(|s| Ok(json!({
+			"enabled": s.sync.state.code.is_some(), "lastSync": s.sync.state.last_sync,
+			"version": s.sync.state.version, "items": s.sync.state.snapshot.len()
+		}))),
+		"sync.code" => with_state(|s| Ok(json!(s.sync.state.code))),
 		"sync.create" | "sync.join" => {
-			let code = if method == "sync.create" {
-				crate::sync::SyncKey::generate().code()
-			} else {
-				let raw: String = arg(a, "code")?;
-				crate::sync::SyncKey::parse(&raw).ok_or_else(|| CoreError::invalid("That isn't a sync code (it starts with BTS1-)"))?.code()
-			};
-			// A fresh device state: everything here counts as new and merges with the vault.
-			let st = crate::sync::State { code: Some(code.clone()), ..Default::default() };
-			crate::sync::save(&data_dir(), &st)?;
-			let out = run_sync()?;
-			Ok(json!({ "code": code, "result": out }))
+			let state = if method == "sync.create" { handle("sync.newCode", &Value::Null)? } else { handle("sync.setCode", a)? };
+			let out = handle("sync.now", &Value::Null)?;
+			Ok(json!({ "code": state["code"], "result": out }))
 		}
-		"sync.now" => run_sync(),
 		"sync.leave" => {
-			let erase: bool = arg::<Option<bool>>(a, "erase")?.unwrap_or(false);
-			let st = crate::sync::load(&data_dir());
-			if erase {
-				if let Some(k) = st.code.as_deref().and_then(crate::sync::SyncKey::parse) {
-					api().request_auth("DELETE", &format!("/api/sync/{}", k.vault_id()), &k.auth(), None)?;
-				}
+			if arg::<Option<bool>>(a, "erase")?.unwrap_or(false) {
+				handle("sync.erase", &Value::Null)?;
 			}
-			let _ = std::fs::remove_file(crate::sync::state_path(&data_dir()));
+			handle("sync.off", &Value::Null)?;
 			Ok(Value::Null)
 		}
 
@@ -865,6 +991,10 @@ mod tests {
 		call("library.played", json!({ "track": track("bbbbbbbbbbb") }));
 		call("library.played", json!({ "track": track("bbbbbbbbbbb"), "hour": 21, "day": 20_000 }));
 		call("library.listened", json!({ "id": "bbbbbbbbbbb", "seconds": 125 }));
+		// Started while stats were switched off: in the history, not in the counts.
+		let off = call("library.played", json!({ "track": track("ddddddddddd"), "count": false }));
+		assert_eq!(off["data"]["library"]["history"][0]["id"], "ddddddddddd");
+		call("library.played", json!({ "track": track("bbbbbbbbbbb"), "count": false }));
 		let ins = call("insights", json!({ "today": 20_000 }));
 		assert_eq!((ins["data"]["totalPlays"].as_u64(), ins["data"]["minutes"].as_u64(), ins["data"]["currentStreak"].as_u64()), (Some(2), Some(2), Some(1)));
 		let smart = call("smart.list", json!({}));
@@ -881,6 +1011,24 @@ mod tests {
 		assert_eq!(lib["data"]["playlists"][0]["tracks"].as_array().unwrap().len(), 2);
 		assert_eq!(lib["data"]["history"][0]["id"], "bbbbbbbbbbb", "history entries are flattened tracks");
 
+		// Previous queues: replacing with `remember` keeps the old one, restore swaps them back.
+		call("queue.set", json!({ "tracks": [track("aaaaaaaaaaa"), track("aaaaaaaaaaa"), track("bbbbbbbbbbb")], "start": 0 }));
+		assert_eq!(call("queue.dedupe", json!({}))["data"]["removed"], 1);
+		call("queue.set", json!({ "tracks": [track("ccccccccccc")], "remember": true }));
+		let h = call("queue.history", json!({}));
+		assert_eq!(h["data"][0]["count"], 2);
+		assert_eq!(h["data"][0]["current"]["id"], "aaaaaaaaaaa");
+		assert!(call("library.get", json!({}))["data"].get("queues").is_none(), "saved queues stay in the core");
+		let saved_at = h["data"][0]["savedAt"].clone();
+		assert_eq!(call("queue.restore", json!({ "index": 0, "savedAt": 1 }))["ok"], false, "a changed entry isn't restored");
+		assert_eq!(call("queue.restore", json!({ "index": 0, "savedAt": saved_at }))["data"]["current"]["id"], "aaaaaaaaaaa");
+		assert_eq!(call("queue.history", json!({}))["data"][0]["current"]["id"], "ccccccccccc");
+		call("queue.clear", json!({ "remember": true }));
+		assert_eq!(call("queue.history", json!({}))["data"][0]["count"], 2);
+		assert_eq!(call("queue.restore", json!({ "index": 9, "savedAt": 0 }))["ok"], false);
+		let sorted = call("library.sort", json!({ "tracks": [track("bbbbbbbbbbb"), { "id": "aaaaaaaaaaa", "title": "a", "artist": "Z" }], "sort": "title" }));
+		assert_eq!(sorted["data"][0]["id"], "aaaaaaaaaaa", "{sorted}");
+		assert_eq!(call("library.sort", json!({ "tracks": [], "sort": "sideways" }))["ok"], false);
 		let bad = call("queue.jump", json!({}));
 		assert_eq!(bad["ok"], false);
 		assert!(bad["error"].as_str().unwrap().contains("position"));
@@ -898,6 +1046,17 @@ mod tests {
 		assert_eq!(st["data"]["theme"], "mello");
 		assert_eq!(st["data"]["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "lyrics").unwrap()["enabled"], false);
 		assert!(call("plugin.protv", json!({ "name": "Q", "tracks": [track("aaaaaaaaaaa")] }))["data"].as_str().unwrap().contains("@https://www.youtube.com/watch?v=aaaaaaaaaaa"));
+
+		// BetterYTS Sync: a code is checked and kept across a restart; syncing without one fails.
+		assert_eq!(call("sync.now", json!({}))["ok"], false);
+		assert_eq!(call("sync.setCode", json!({ "code": "BTS1-1234" }))["ok"], false);
+		let code = crate::sync::code_of(&[7u8; 32]);
+		let set = call("sync.setCode", json!({ "code": &code }));
+		assert_eq!((set["data"]["enabled"].as_bool(), set["data"]["code"].as_str()), (Some(true), Some(code.as_str())));
+		call("init", json!({ "dataDir": dir.to_string_lossy() }));
+		assert_eq!(call("sync.get", json!({}))["data"]["code"], code, "the code survives a restart");
+		assert_eq!(call("sync.off", json!({}))["data"]["removed"], true);
+		assert_eq!(call("sync.get", json!({}))["data"]["enabled"], false);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

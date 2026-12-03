@@ -80,7 +80,8 @@ object Core {
     private suspend fun queue(method: String, args: JSONObject = JSONObject()) = QueueState.from(obj("queue.$method", args))
 
     suspend fun queueGet() = queue("get")
-    suspend fun queueSet(tracks: List<Track>, start: Int, shuffle: Boolean) = queue("set", args("tracks" to Track.array(tracks), "start" to start, "shuffle" to shuffle))
+    /** `remember` keeps the queue being replaced in "Previous queues". */
+    suspend fun queueSet(tracks: List<Track>, start: Int, shuffle: Boolean, remember: Boolean = false) = queue("set", args("tracks" to Track.array(tracks), "start" to start, "shuffle" to shuffle, "remember" to remember))
     suspend fun queueNext(user: Boolean) = queue("next", args("user" to user))
     suspend fun queuePrevious() = queue("previous")
     suspend fun queueJump(position: Int) = queue("jump", args("position" to position))
@@ -91,7 +92,16 @@ object Core {
     suspend fun queueMove(from: Int, to: Int) = queue("move", args("from" to from, "to" to to))
     suspend fun queueShuffle() = queue("shuffle")
     suspend fun queueRepeat() = queue("repeat")
-    suspend fun queueClear() = queue("clear")
+    suspend fun queueClear(remember: Boolean = false) = queue("clear", args("remember" to remember))
+
+    /** Removes repeats of songs; returns the queue and how many were removed. */
+    suspend fun queueDedupe(): Pair<QueueState, Int> = obj("queue.dedupe").let { QueueState.from(it) to it.optInt("removed") }
+    suspend fun queueHistory(): List<SavedQueue> = (request("queue.history") as? org.json.JSONArray).mapObjects(SavedQueue::from)
+    suspend fun queueRestore(index: Int, savedAt: Long) = queue("restore", args("index" to index, "savedAt" to savedAt))
+
+    /** Sorts songs in the core, which has the play counts: natural, title, artist, mostPlayed, recentlyPlayed… */
+    suspend fun sortTracks(tracks: List<Track>, sort: String): List<Track> =
+        Track.list(request("library.sort", args("tracks" to Track.array(tracks), "sort" to sort)) as? org.json.JSONArray)
 
     // ---- library ----
     suspend fun library() = Library.from(obj("library.get"))
@@ -104,12 +114,20 @@ object Core {
 
     suspend fun toggleFavorite(track: Track) = libraryOp("favorite", args("track" to track.toJson()))
     /** Counts a play. [hour] and [day] are the phone's local hour and epoch day, for insights. */
-    suspend fun played(track: Track, hour: Int, day: Long) = libraryOp("played", args("track" to track.toJson(), "hour" to hour, "day" to day)).first
+    suspend fun played(track: Track, hour: Int, day: Long, count: Boolean = true) = libraryOp("played", args("track" to track.toJson(), "hour" to hour, "day" to day, "count" to count)).first
 
     /** Time actually listened to a song, reported when it stops. */
-    suspend fun listened(id: String, seconds: Long) {
-        request("library.listened", args("id" to id, "seconds" to seconds))
+    suspend fun listened(id: String, seconds: Long, day: Long) {
+        request("library.listened", args("id" to id, "seconds" to seconds, "day" to day))
     }
+
+    /** A song skipped in its first 30 seconds, on local epoch [day]. */
+    suspend fun skipped(id: String, day: Long) {
+        request("library.skipped", args("id" to id, "day" to day))
+    }
+
+    /** Switches listening stats off (nothing is recorded) or back on. */
+    suspend fun setStatsOff(off: Boolean) = libraryOp("statsOff", args("off" to off)).first
 
     suspend fun removeHistory(id: String) = libraryOp("removeHistory", args("id" to id)).first
     suspend fun clearStats() = libraryOp("clearStats").first
@@ -432,6 +450,9 @@ object Core {
     }
 
     suspend fun setSponsorCategories(ids: List<String>) = settingsFrom(obj("settings.sponsorCategories", args("categories" to org.json.JSONArray(ids))))
+
+    /** DeArrow's best community title for a song, or null when nobody has submitted one. */
+    suspend fun dearrow(id: String): String? = (request("plugin.dearrow", args("id" to id)) as? JSONObject)?.str("title")
 
     // ---- dislikes, album actions, sharing, scrobbling ----
 

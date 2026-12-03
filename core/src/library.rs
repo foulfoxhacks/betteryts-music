@@ -64,6 +64,19 @@ pub struct PlayStat {
 	/// Seconds actually listened (reported by the app as songs stop), not the song's length.
 	#[serde(default)]
 	pub seconds: u64,
+	/// Times you skipped it in its first 30 seconds.
+	#[serde(default)]
+	pub skips: u32,
+}
+
+/// One local day of listening.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DayStat {
+	pub day: u32,
+	pub seconds: u64,
+	pub plays: u32,
+	pub skips: u32,
 }
 
 /// When listening happens, for local insights: plays per local hour, and the local days with any plays.
@@ -74,6 +87,28 @@ pub struct Listening {
 	/// Local epoch days (days since 1970-01-01 in the phone's time zone), ascending, unique.
 	pub days: Vec<u32>,
 	pub seconds: u64,
+	/// Per local day, ascending, the last `MAX_DAYS`.
+	pub daily: Vec<DayStat>,
+	pub skips: u64,
+}
+
+impl Listening {
+	/// The day's entry, added if new; None for a day older than everything kept.
+	fn day_mut(&mut self, day: u32) -> Option<&mut DayStat> {
+		let i = match self.daily.binary_search_by_key(&day, |d| d.day) {
+			Ok(i) => i,
+			Err(0) if self.daily.len() >= MAX_DAYS => return None,
+			Err(mut i) => {
+				if self.daily.len() >= MAX_DAYS {
+					self.daily.remove(0);
+					i -= 1;
+				}
+				self.daily.insert(i, DayStat { day, ..Default::default() });
+				i
+			}
+		};
+		self.daily.get_mut(i)
+	}
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -111,6 +146,21 @@ pub struct SavedSmart {
 	pub rule: crate::smart::Rule,
 }
 
+/// A queue you replaced or cleared, so it can come back from "Previous queues".
+/// Not part of BetterYTS backups or sync.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQueue {
+	pub tracks: Vec<Track>,
+	/// The song that was playing, as an index into `tracks`.
+	pub position: usize,
+	pub saved_at: u64,
+}
+
+pub const MAX_QUEUES: usize = 10;
+/// Songs kept per saved queue: a window around the song that was playing.
+pub const MAX_SAVED_QUEUE_TRACKS: usize = 300;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Library {
@@ -130,8 +180,14 @@ pub struct Library {
 	pub world_sends: Vec<WorldSend>,
 	/// Songs you disliked: never played by stations, skipped in the queue when that's on.
 	pub disliked: Vec<Track>,
+	/// Listening statistics are switched off: plays, time and skips aren't recorded.
+	pub stats_off: bool,
 	/// Tempo/key/energy of analysed songs (songs on the device), by track ID.
 	pub features: std::collections::HashMap<String, crate::analysis::Features>,
+	/// Queues you moved away from, newest first.
+	pub queues: Vec<SavedQueue>,
+	/// The newest `saved_at` ever given, so a removed entry's value is never reused.
+	pub queue_stamp: u64,
 }
 
 pub const MAX_FEATURES: usize = 5000;
@@ -278,6 +334,9 @@ impl Library {
 	/// Counts a play. `hour` (0–23) and `day` (local epoch day) come from the phone, which knows its
 	/// time zone; without them only the count is kept.
 	pub fn record_play(&mut self, track: &Track, at: u64, hour: Option<u32>, day: Option<u32>) {
+		if self.stats_off {
+			return;
+		}
 		if let Some(s) = self.stats.iter_mut().find(|s| s.track.id == track.id) {
 			s.count = s.count.saturating_add(1);
 			s.last_played = at;
@@ -289,10 +348,13 @@ impl Library {
 					self.stats.swap_remove(i);
 				}
 			}
-			self.stats.push(PlayStat { track: track.clone(), count: 1, first_played: at, last_played: at, seconds: 0 });
+			self.stats.push(PlayStat { track: track.clone(), count: 1, first_played: at, last_played: at, seconds: 0, skips: 0 });
 		}
 		if let Some(h) = hour.filter(|h| *h < 24) {
 			self.listening.hours[h as usize] = self.listening.hours[h as usize].saturating_add(1);
+		}
+		if let Some(ds) = day.and_then(|d| self.listening.day_mut(d)) {
+			ds.plays = ds.plays.saturating_add(1);
 		}
 		if let Some(d) = day {
 			if let Err(i) = self.listening.days.binary_search(&d) {
@@ -305,11 +367,31 @@ impl Library {
 	}
 
 	/// Adds listened time for a track (capped per report, so a stuck player can't inflate it).
-	pub fn add_listened(&mut self, id: &str, seconds: u64) {
+	pub fn add_listened(&mut self, id: &str, seconds: u64, day: Option<u32>) {
+		if self.stats_off {
+			return;
+		}
 		let secs = seconds.min(6 * 3600);
+		if let Some(ds) = day.and_then(|d| self.listening.day_mut(d)) {
+			ds.seconds = ds.seconds.saturating_add(secs);
+		}
 		self.listening.seconds = self.listening.seconds.saturating_add(secs);
 		if let Some(s) = self.stats.iter_mut().find(|s| s.track.id == id) {
 			s.seconds = s.seconds.saturating_add(secs);
+		}
+	}
+
+	/// A song skipped early (the app decides what counts as a skip).
+	pub fn record_skip(&mut self, id: &str, day: Option<u32>) {
+		if self.stats_off {
+			return;
+		}
+		self.listening.skips = self.listening.skips.saturating_add(1);
+		if let Some(ds) = day.and_then(|d| self.listening.day_mut(d)) {
+			ds.skips = ds.skips.saturating_add(1);
+		}
+		if let Some(s) = self.stats.iter_mut().find(|s| s.track.id == id) {
+			s.skips = s.skips.saturating_add(1);
 		}
 	}
 
@@ -507,6 +589,29 @@ impl Library {
 		self.smart.retain(|s| s.id != id);
 		self.pinned.retain(|k| k != &format!("smart:{id}"));
 		self.smart.len() != before
+	}
+
+	/// Keeps a queue you're leaving. The same list again moves to the top instead of repeating.
+	pub fn remember_queue(&mut self, tracks: Vec<Track>, position: usize, at: u64) -> bool {
+		if tracks.is_empty() {
+			return false;
+		}
+		let position = position.min(tracks.len() - 1);
+		let start = position.saturating_sub(MAX_SAVED_QUEUE_TRACKS / 2).min(tracks.len().saturating_sub(MAX_SAVED_QUEUE_TRACKS));
+		let tracks: Vec<Track> = tracks.into_iter().skip(start).take(MAX_SAVED_QUEUE_TRACKS).collect();
+		let same = |q: &SavedQueue| q.tracks.len() == tracks.len() && q.tracks.iter().zip(&tracks).all(|(a, b)| a.id == b.id);
+		self.queues.retain(|q| !same(q));
+		// Later than every kept entry, so `saved_at` names exactly one queue.
+		let saved_at = at.max(self.queue_stamp + 1);
+		self.queue_stamp = saved_at;
+		self.queues.insert(0, SavedQueue { tracks, position: position - start, saved_at });
+		self.queues.truncate(MAX_QUEUES);
+		true
+	}
+
+	/// Takes a saved queue out of the list, to play it again.
+	pub fn take_queue(&mut self, index: usize) -> Option<SavedQueue> {
+		(index < self.queues.len()).then(|| self.queues.remove(index))
 	}
 
 	pub fn is_following(&self, id: &str) -> bool {
@@ -748,6 +853,59 @@ mod tests {
 		assert_eq!(l.favorites.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a", "b"], "keeps the list's order on top");
 		assert!(l.toggle_dislike(t("c")));
 		assert!(!l.toggle_dislike(t("c")));
+	}
+
+	#[test]
+	fn previous_queues_are_bounded_and_deduplicated() {
+		let mut l = Library::default();
+		assert!(!l.remember_queue(vec![], 0, 1));
+		assert!(l.remember_queue(vec![t("a"), t("b")], 5, 1));
+		assert_eq!(l.queues[0].position, 1, "position is clamped");
+		l.remember_queue(vec![t("c")], 0, 2);
+		l.remember_queue(vec![t("a"), t("b")], 0, 3);
+		assert_eq!(l.queues.len(), 2, "the same list moves to the top");
+		assert_eq!((l.queues[0].saved_at, l.queues[0].position), (3, 0));
+		l.remember_queue(vec![t("d")], 0, 3);
+		assert_eq!(l.queues[0].saved_at, 4, "saved in the same millisecond: still unique");
+		for i in 0..20 {
+			l.remember_queue(vec![t(&format!("x{i}"))], 0, 10 + i);
+		}
+		assert_eq!(l.queues.len(), MAX_QUEUES);
+		// A long queue keeps a window around the song that was playing.
+		let long: Vec<Track> = (0..1000).map(|i| t(&format!("s{i}"))).collect();
+		l.remember_queue(long, 900, 99);
+		let q = &l.queues[0];
+		assert_eq!(q.tracks.len(), MAX_SAVED_QUEUE_TRACKS);
+		assert_eq!(q.tracks[q.position].id, "s900");
+		assert_eq!(l.take_queue(0).map(|q| q.saved_at), Some(99));
+		l.remember_queue(vec![t("e")], 0, 50);
+		assert_eq!(l.queues[0].saved_at, 100, "a clock that went back doesn't reuse a removed entry's value");
+		assert!(l.take_queue(50).is_none());
+		assert_eq!(l.queues.len(), MAX_QUEUES);
+	}
+
+	#[test]
+	fn daily_listening_skips_and_the_off_switch() {
+		let mut l = Library::default();
+		l.record_play(&t("a"), 1, Some(9), Some(20));
+		l.add_listened("a", 120, Some(20));
+		l.add_listened("a", 60, Some(21));
+		l.record_skip("a", Some(21));
+		assert_eq!(l.listening.daily, vec![DayStat { day: 20, seconds: 120, plays: 1, skips: 0 }, DayStat { day: 21, seconds: 60, plays: 0, skips: 1 }]);
+		assert_eq!((l.stats[0].skips, l.listening.skips, l.listening.seconds), (1, 1, 180));
+		for d in 100..100 + MAX_DAYS as u32 + 5 {
+			l.add_listened("a", 1, Some(d));
+		}
+		assert_eq!(l.listening.daily.len(), MAX_DAYS);
+		assert_eq!(l.listening.daily.last().map(|d| d.day), Some(104 + MAX_DAYS as u32));
+		l.add_listened("a", 1, Some(3));
+		assert_eq!(l.listening.daily.len(), MAX_DAYS, "a day older than everything kept is dropped");
+		l.stats_off = true;
+		let before = l.clone();
+		l.record_play(&t("b"), 2, Some(9), Some(900));
+		l.add_listened("a", 50, Some(900));
+		l.record_skip("a", Some(900));
+		assert_eq!(l, before, "nothing is recorded while stats are off");
 	}
 
 	#[test]

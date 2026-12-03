@@ -97,6 +97,14 @@ fun SettingsScreen(vm: AppViewModel, pad: PaddingValues) {
                     checked = vm.resumeEnabled,
                 ) { vm.setResume(it) }
             }
+            item {
+                ToggleRow(
+                    icon = AppIcons.Lyrics,
+                    title = "Captions on by default",
+                    description = "When a song has captions, turn them on straight away. Pick a language, or Off, in the player's Sound panel.",
+                    checked = vm.captionsOn,
+                ) { vm.setCaptions(it) }
+            }
             item { PlaybackExtras(vm) }
 
             item {

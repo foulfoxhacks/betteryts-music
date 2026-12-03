@@ -177,8 +177,10 @@ fun App(vm: AppViewModel, player: PlayerController) {
                 },
                 modifier = Modifier.offset(x, y).size(w, h),
             )
-            // Device files have no video: show their cover art in the video's place.
-            if (current.isLocal) {
+            // Device files have no video, and Song mode hides it: the cover art shows in its place
+            // while the video keeps playing underneath (so playback, background play and PiP are unchanged).
+            // PiP always shows the video: the Song/Video switch isn't reachable there.
+            if (current.isLocal || (!pip && !vm.videoMode)) {
                 Box(Modifier.offset(x, y).size(w, h).background(Brand.Ink), contentAlignment = Alignment.Center) {
                     RemoteImage(current.largeArt, Modifier.fillMaxHeight().aspectRatio(1f))
                 }
@@ -201,6 +203,7 @@ fun App(vm: AppViewModel, player: PlayerController) {
 
             vm.playlistPickerFor?.let { AddToPlaylistDialog(vm, it) }
             vm.pendingBackup?.let { BackupPreviewDialog(vm, it) }
+            vm.previousQueues?.let { PreviousQueuesDialog(vm, it) }
             if (vm.soundOpen) SoundPanel(vm, player) { vm.soundOpen = false }
             if (vm.lanOpen) LanSheet(vm) { vm.lanOpen = false }
             if (vm.accountOpen) AccountSheet(vm)
