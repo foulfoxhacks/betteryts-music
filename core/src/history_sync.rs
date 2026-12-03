@@ -134,7 +134,8 @@ pub fn merge_history(snapshot: &Snapshot, ledger: &Ledger, local: &[Value], remo
     let mine = index(local, 500)?;
     let theirs = index(remote, MAX_SHARED_HISTORY)?;
     for (key, hash) in snapshot {
-        if !key.strip_prefix("h:").is_some_and(crate::backup::is_video_id) || hash.parse::<u64>().is_err() {
+        if !key.strip_prefix("h:").is_some_and(crate::backup::is_video_id)
+            || hash.parse::<u64>().map(|n| n.to_string()).ok().as_deref() != Some(hash.as_str()) {
             return Err("Invalid history snapshot".into());
         }
     }
@@ -148,7 +149,7 @@ pub fn merge_history(snapshot: &Snapshot, ledger: &Ledger, local: &[Value], remo
     for (key, (hash, value)) in &mine {
         if snapshot.get(key) != Some(hash) {
             let event_time = value.get("at").and_then(Value::as_u64).ok_or("Invalid history entry")?;
-            if local_ledger.get(key).is_none_or(|(previous, _)| event_time > *previous) {
+            if local_ledger.get(key).map_or(true, |(previous, _)| event_time > *previous) {
                 local_ledger.insert(key.clone(), (event_time, Some(hash.clone())));
             }
         }
