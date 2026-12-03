@@ -5,7 +5,9 @@ The same statement is shown in the app under Settings › About › Privacy.
 
 ## Stays on your device
 Liked songs, playlists, history, followed artists, stations, smart playlists, search history,
-listening statistics and settings. Backups are files you save yourself; the app never uploads one.
+listening statistics and settings. Listening history stays local unless you explicitly enable the
+separate History sharing setting on each device. Local-file plays, listening statistics and search
+history remain local. Backups are files you save yourself; the app never uploads one.
 Listening statistics and search history are never included in backups.
 
 ## Sent to services, and why
@@ -16,7 +18,7 @@ Listening statistics and search history are never included in backups.
 | YouTube Music (music.youtube.com) | The song a radio/station grows from | Radio and stations |
 | LRCLIB (lrclib.net) | Song title and artist | Lyrics plugin on |
 | Google / Spotify | OAuth sign-in; read-only import | Only if you connect them; tokens stay on the device |
-| BetterYTS Sync (`/api/sync/…`) | Only the encrypted library: a score-random ID, an auth secret and AES-256-GCM ciphertext, none of which can be read without your sync code | Settings › Sync, after you create or enter a code |
+| BetterYTS Sync (`/api/sync/…`) | Encrypted library data in its own vault. Optional listening history uses a separate vault ID, auth secret and AES-256-GCM key derived with a different namespace; the server sees ciphertext only | Library Sync after you create or enter a code; history only after you separately opt in on each device |
 | BetterYTS rooms | Room playback messages | Listen Together |
 | BetterYTS VRChat handoff | Only the playlists you pick: song IDs, titles, channel names | Send to a VRChat world |
 | Scrobbling service you connect | Song, artist, time played | Only if you connect one |
@@ -25,9 +27,12 @@ Listening statistics and search history are never included in backups.
 Every service sees your IP address, as with any website.
 
 **Sync**: the library is encrypted on your device with a key derived from your sync code, which
-never leaves your devices. BetterYTS stores ciphertext and can't read it, and sync covers liked
+never leaves your devices. BetterYTS stores ciphertext and can't read it. Library Sync covers liked
 songs, playlists, followed artists, dislikes, smart playlists and hidden lists — not the queue,
-listening statistics or search history.
+listening statistics or search history. Optional listening-history sharing is a separate encrypted
+vault, off by default on every device, and shares up to 300 recent YouTube plays (never local files).
+Turning it off stops future uploads but does not delete an existing server copy; use the explicit
+erase control to delete that copy. Each device must opt in separately.
 
 ## Diagnostics
 Settings › Diagnostics is local. A copied report leaves out song IDs, searches, tokens and room
