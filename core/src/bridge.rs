@@ -1011,6 +1011,11 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 				Err(message) => {
 					let _ = with_state(|s| {
 						if s.history_sync.state == state_before {
+							// An opt-in isn't accepted until its first remote round-trip succeeds. This
+							// prevents a device that never synced from recreating a vault after an erase.
+							if s.history_sync.state.version == 0 && s.history_sync.state.last_sync.is_none() {
+								s.history_sync.state.enabled = false;
+							}
 							s.history_sync.state.last_error = Some(message.clone());
 							s.history_sync.save()?;
 						}
