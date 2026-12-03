@@ -82,7 +82,16 @@ code.code { background: var(--deep); padding: 8px 10px; border-radius: 8px; disp
 #right { grid-column: 3; grid-row: 2; background: var(--deep); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; border-left: 1px solid var(--line); }
 body.noright #right { display: none; }
 /* The embedded player stays visible and at least 200×200 (YouTube's embed terms). */
-#video { width: 100%; min-width: 220px; aspect-ratio: 16/9; min-height: 200px; background: #000; border-radius: 14px; overflow: hidden; flex: none; }
+#video { width: 100%; min-width: 220px; flex: none; }
+.player-modes { display: flex; gap: 6px; margin-bottom: 8px; }
+.player-modes button[aria-pressed="true"] { border-color: var(--gold); }
+.video-stage { display: flex; justify-content: center; background: #000; border-radius: 14px; overflow: hidden; }
+.video-frame { flex: 1; min-width: 200px; min-height: 200px; aspect-ratio: 16/9; position: relative; }
+#video .video-frame > * { position: absolute; inset: 0; }
+#song-art { display: none; width: 30%; max-width: 160px; object-fit: cover; align-self: center; aspect-ratio: 1; margin-right: 8px; }
+.song-mode #song-art { display: block; }
+.song-mode .video-frame { flex: 0 1 320px; }
+@media (max-width: 1100px) { body:not(.full) #song-art { display: none; } }
 #video iframe, #yt { width: 100%; height: 100%; border: 0; }
 .now-info b { display: block; font-size: 17px; } .now-info a, .now-info span { display: block; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); } .tabs button { background: none; border-radius: 0; padding: 8px 10px; color: var(--muted); } .tabs button.on { color: var(--paper); box-shadow: inset 0 -2px 0 var(--accent); }

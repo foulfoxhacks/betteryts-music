@@ -129,6 +129,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** Playback preferences that don't belong in the Rust core: speed and resume. */
     private val playPrefs = app.getSharedPreferences("playback", android.content.Context.MODE_PRIVATE)
 
+    var songView by mutableStateOf(playPrefs.getBoolean("songView", false))
+        private set
+
+    fun selectSongView(on: Boolean) {
+        songView = on
+        playPrefs.edit().putBoolean("songView", on).apply()
+    }
+
     /** Speed for every song (0.5x–2x). YouTube starts each new video at 1x, so the player re-applies it. */
     var speed by mutableFloatStateOf(1f)
         private set
@@ -289,7 +297,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** A link shared into the app, or opened from music.youtube.com / BetterYTS. */
     fun openLink(text: String) = io {
         when (val link = Core.resolveLink(text)) {
-            is Link.Video -> playTracks(listOf(Core.video(link.id)), 0)
+            is Link.Video -> playTracks(listOf(Core.video(link.id)), 0, playImmediately = autoplayLinks)
             is Link.Playlist -> openCollection(Collection(link.id, "playlist", "Playlist", ""))
             is Link.ArtistLink -> openArtist(link.id)
             is Link.Search -> {
@@ -487,7 +495,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** Saved and recent stations, for Library and Home. */
     var stations by mutableStateOf(Stations())
         private set
-    private var radioLoading = false
+    private var radioRequest = 0L
+    private var pendingRadio: Long? = null
+    private var waitingForRadio: String? = null
 
     /** What the radio is "songs like", for the player header. */
     val radioFor: String? get() = station?.label
@@ -503,9 +513,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** Plays a saved or recent station again (fresh songs, same tuning and blocked songs). */
     fun resumeStation(st: Station) {
         if (!canStartRadio()) return
-        io {
+        requestStation(seed = null) {
             val own = if (st.kind == "library") library.playlist(st.seedId)?.tracks else null
-            applyStationPage(Core.stationResume(st.id, own), seed = null)
+            Core.stationResume(st.id, own)
         }
     }
 
@@ -523,21 +533,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             return
         }
         if (!canStartRadio()) return
-        io {
-            message = "Starting radio…"
-            applyStationPage(Core.stationStart(kind, id, title, art, tracks = ownTracks), seedTrack)
-        }
+        requestStation(seedTrack) { Core.stationStart(kind, id, title, art, tracks = ownTracks) }
     }
 
-    private suspend fun applyStationPage(page: dev.foulfoxhacks.betteryts.music.core.StationPage, seed: Track?) {
-        station = page.station
-        // A song's radio starts with that song.
-        val tracks = if (seed != null) listOf(seed) + page.tracks.filter { it.id != seed.id } else page.tracks
-        if (tracks.isEmpty()) throw CoreException("No radio for this one. Try a different song.")
-        applyQueue(Core.queueSet(tracks, 0, false))
-        playCurrent()
-        message = page.station?.label?.let { "Radio: $it" } ?: "Radio started"
-        refreshStations()
+    private fun requestStation(seed: Track?, getPage: suspend () -> dev.foulfoxhacks.betteryts.music.core.StationPage) {
+        val request = ++radioRequest
+        pendingRadio = request
+        io {
+            try {
+                if (request != radioRequest || room != null) return@io
+                message = "Starting radio…"
+                val page = getPage()
+                if (request != radioRequest || room != null) return@io
+                val tracks = if (seed != null) listOf(seed) + page.tracks.filter { it.id != seed.id } else page.tracks
+                if (tracks.isEmpty()) throw CoreException("No radio for this one. Try a different song.")
+                val newQueue = Core.queueSet(tracks, 0, false, radio = true)
+                if (request != radioRequest || room != null) return@io
+                val keepPlaying = player?.playing == true && player?.currentId == newQueue.current?.id
+                station = page.station
+                pendingRadio = null
+                applyQueue(newQueue)
+                if (!keepPlaying) playCurrent()
+                val label = page.station?.label ?: "Radio"
+                message = if (page.station?.catalog == true) "$label · BetterYTS mix" else label
+                refreshStations()
+            } catch (e: CoreException) {
+                if (request == radioRequest) message = e.message
+            } finally {
+                if (pendingRadio == request) pendingRadio = null
+            }
+        }
     }
 
     fun refreshStations() = io { stations = Core.stations() }
@@ -599,9 +624,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     }
 
     private suspend fun stopStation() {
-        if (station == null) return
+        radioRequest++
+        waitingForRadio = null
+        val stop = station != null || pendingRadio != null
+        pendingRadio = null
         station = null
-        stations = Core.stationStop()
+        if (stop) stations = Core.stationStop()
     }
 
     /**
@@ -610,7 +638,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
      * station stop doesn't undo it.
      */
     private suspend fun applyLeavingStation(q: QueueState) {
-        val had = station != null
+        radioRequest++
+        waitingForRadio = null
+        val had = station != null || pendingRadio != null
+        pendingRadio = null
         station = null
         applyQueue(q)
         if (had) {
@@ -625,31 +656,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     private fun topUpRadio() {
         val q = queue
         val current = q.current ?: return
-        if (!pluginOn("radio") || !autoplay || room != null || radioLoading || q.repeat != Repeat.Off) return
+        if (!pluginOn("radio") || (!autoplay && station == null) || room != null || pendingRadio != null || q.repeat != Repeat.Off) return
         // A list of device files ends where it ends, unless it's already riding a station.
         if (current.isLocal && station == null) return
         if (q.tracks.size - 1 - q.position > 3) return
-        radioLoading = true
+        val request = radioRequest
+        pendingRadio = request
         viewModelScope.launch {
             try {
                 ready.join()
+                if (request != radioRequest || room != null) return@launch
                 // Continue the station we're on; otherwise grow a new one from the current song.
                 val page = if (station != null) Core.stationMore() else Core.stationStart("track", current.id, current.title, current.art)
+                if (request != radioRequest || queue.generation != q.generation || room != null) return@launch
                 station = page.station
                 val have = queue.tracks.map { it.id }.toSet()
                 val fresh = page.tracks.filter { it.id !in have && !it.live }.distinctBy { it.id }
                 if (fresh.isNotEmpty() && room == null) {
-                    queue = Core.queueAddAll(fresh).also(::saveQueue)
+                    val updated = Core.queueAddAll(fresh, expectedGeneration = q.generation)
+                    if (request != radioRequest || room != null) return@launch
+                    queue = updated.also(::saveQueue)
                     // The queue had already run out: carry on with the first new song.
-                    if (endedId == current.id && queue.current?.id == current.id && !(player?.playing ?: false)) {
+                    if (autoNext && queue.hasNext && waitingForRadio != null && queue.current?.id == waitingForRadio && player?.playing != true) {
+                        waitingForRadio = null
                         applyQueue(Core.queueNext(user = false))
                         playCurrent()
                     }
                 }
             } catch (_: CoreException) {
-                // No radio this time; the queue just ends as before.
+                if (request == radioRequest && waitingForRadio != null && room == null) {
+                    message = "Couldn't add more songs to the queue."
+                    waitingForRadio = null
+                }
             } finally {
-                radioLoading = false
+                if (pendingRadio == request) pendingRadio = null
             }
         }
     }
@@ -915,10 +955,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         showHint(if (seconds > 0) "+${seconds.toInt()} s" else "${seconds.toInt()} s")
     }
 
-    private fun playCurrent() {
+    private fun playCurrent(playImmediately: Boolean = true) {
         val t = queue.current ?: return
+        waitingForRadio = null
         endedId = null
-        if (lanHost && !t.isLocal) {
+        if (playImmediately && lanHost && !t.isLocal) {
             // Everyone cues the song now and starts it together a moment later.
             val start = resumePosition(t)
             player?.load(t.id, start, autoplay = false)
@@ -928,7 +969,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             onTrackChanged(t)
             return
         }
-        player?.load(t.id, resumePosition(t))
+        player?.load(t.id, resumePosition(t), autoplay = playImmediately)
         onTrackChanged(t)
     }
 
@@ -1142,7 +1183,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         }
     }
 
-    fun playTracks(tracks: List<Track>, start: Int, shuffle: Boolean = false) {
+    fun playTracks(tracks: List<Track>, start: Int, shuffle: Boolean = false, playImmediately: Boolean = true) {
         if (tracks.isEmpty()) return
         if (room != null) {
             val t = tracks[start.coerceIn(0, tracks.lastIndex)]
@@ -1157,7 +1198,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             // A new list you chose; when it runs out, a new station grows from its last song.
             val q = Core.queueSet(tracks, start, shuffle, remember = true)
             applyLeavingStation(q)
-            playCurrent()
+            playCurrent(playImmediately)
         }
     }
 
@@ -1513,8 +1554,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             message = "Sleep timer: goodnight"
             return
         }
+        if (!autoNext) return
         io {
+            val request = radioRequest
             val q = Core.queueNext(user = false)
+            if (request != radioRequest || room != null) return@io
+            waitingForRadio = if (q.ended) id else null
             applyQueue(q)
             if (!q.ended) playCurrent()
         }
@@ -1529,6 +1574,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             return
         }
         message = PlayerController.describe(code)
+        // A player-wide failure affects the entire queue; keep the current song selected.
+        if (PlayerController.isEmbedFailure(code)) return
         // In a room, one member's player failing mustn't skip the song for everyone.
         if (room != null) {
             message = "This video can't play here (error $code). The room keeps going."
@@ -1626,6 +1673,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     fun mergePlaylists(target: String, source: String, deleteSource: Boolean) = io {
         val (lib, n) = Core.mergePlaylists(target, source, deleteSource)
         library = lib
+        if (n == null || n == JSONObject.NULL) {
+            message = "Not enough room in the playlist to merge and delete the original."
+            return@io
+        }
         if (deleteSource) stack.removeAll { it is Route.PlaylistRoute && it.id == source }
         message = "Merged: ${(n as? Number)?.toInt() ?: 0} new songs in ${lib.playlist(target)?.name ?: "the playlist"}"
     }
@@ -1872,6 +1923,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var autoplay by mutableStateOf(look.getBoolean("autoplay", true))
         private set
 
+    var autoplayLinks by mutableStateOf(look.getBoolean("autoplayLinks", true))
+        private set
+
+    var autoNext by mutableStateOf(look.getBoolean("autoNext", true))
+        private set
+
+    fun updateAutoplayLinks(on: Boolean) {
+        autoplayLinks = on
+        look.edit().putBoolean("autoplayLinks", on).apply()
+    }
+
+    fun updateAutoNext(on: Boolean) {
+        autoNext = on
+        look.edit().putBoolean("autoNext", on).apply()
+    }
+
     fun chooseAccent(argb: Long?) {
         accent = argb
         look.edit().putLong("accent", argb ?: 0L).apply()
@@ -2036,7 +2103,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     fun importBackup(uri: android.net.Uri) = io {
         val app = getApplication<Application>()
         val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            app.contentResolver.openInputStream(uri)?.use { s -> s.readBytes().takeIf { it.size <= 5_000_000 }?.toString(Charsets.UTF_8) }
+            app.contentResolver.openInputStream(uri)?.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (out.size() <= 5_000_000) {
+                    val n = stream.read(buffer, 0, minOf(buffer.size, 5_000_001 - out.size()))
+                    if (n <= 0) break
+                    out.write(buffer, 0, n)
+                }
+                val bytes = out.toByteArray()
+                bytes.takeIf { it.size <= 5_000_000 }?.toString(Charsets.UTF_8)
+            }
         } ?: throw CoreException("That file is too big to be a BetterYTS backup")
         pendingBackup = PendingBackup(text, Core.backupPreview(text, replace = false), replace = false)
     }

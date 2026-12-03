@@ -166,6 +166,7 @@ data class Station(
     val played: Int,
     val skips: Int,
     val blocked: Int,
+    val catalog: Boolean,
     val lastPlayedAt: Long,
 ) {
     val label: String
@@ -190,6 +191,7 @@ data class Station(
                 played = o.optInt("played"),
                 skips = o.optInt("skips"),
                 blocked = o.optInt("blocked"),
+                catalog = o.optBoolean("catalog"),
                 lastPlayedAt = o.optLong("lastPlayedAt"),
             )
         }

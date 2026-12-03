@@ -66,9 +66,11 @@ pub struct Station {
 	/// The song the current radio grows from (the seed's, or the last "more like this").
 	#[serde(default)]
 	pub radio_from: Option<String>,
-	/// YouTube Music's continuation. Opaque; it expires, so it's never trusted to still work.
+	/// The current source's continuation. Opaque; it can expire.
 	#[serde(default)]
 	pub next: Option<String>,
+	#[serde(default)]
+	pub catalog: bool,
 	/// Songs already handed out, oldest first.
 	#[serde(default)]
 	pub seen: Vec<String>,
@@ -109,6 +111,9 @@ pub trait Source {
 	fn playlist_radio(&self, playlist_id: &str) -> Result<RadioPage, String>;
 	fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>, String>;
 	fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String>;
+	fn catalog_radio(&self, _video_id: &str, _continuation: Option<&str>) -> Result<RadioPage, String> {
+		Ok(RadioPage::default())
+	}
 }
 
 pub fn station_id(kind: SeedKind, id: &str) -> String {
@@ -135,6 +140,7 @@ impl Station {
 			seed,
 			mix,
 			next: None,
+			catalog: false,
 			seen: Vec::new(),
 			blocked_tracks: Vec::new(),
 			blocked_artists: Vec::new(),
@@ -238,23 +244,70 @@ fn seeded_from_list(station: &mut Station, src: &dyn Source, own: Vec<Track>) ->
 
 /// Starts (or restarts) a station. `own` carries a library playlist's songs.
 pub fn start(station: &mut Station, src: &dyn Source, own: Option<Vec<Track>>, known_artists: &HashSet<String>, hidden: &dyn Fn(&Track) -> bool) -> Result<Outcome, String> {
-	let (tracks, next) = match (station.seed.kind, own) {
-		(SeedKind::Library, Some(own)) => seeded_from_list(station, src, own)?,
+	station.catalog = false;
+	let first = match (station.seed.kind, own) {
+		(SeedKind::Library, Some(own)) => seeded_from_list(station, src, own),
 		(SeedKind::Library, None) => return Err("That playlist is empty".into()),
-		_ => first_page(station, src)?,
+		_ => first_page(station, src),
 	};
-	station.next = next;
-	let (tracks, filtered) = station.take(tracks, known_artists, hidden);
-	if tracks.is_empty() {
-		return Err("No radio for this one. Try a different song.".into());
+	let (tracks, filtered) = match first {
+		Ok((tracks, next)) => {
+			station.next = next;
+			station.take(tracks, known_artists, hidden)
+		}
+		Err(e) if station.radio_from.is_none() => return Err(e),
+		Err(_) => (Vec::new(), 0),
+	};
+	let has_radio = match station.seed.kind {
+		SeedKind::Track => tracks.iter().any(|t| t.id != station.seed.id),
+		_ => !tracks.is_empty(),
+	};
+	if has_radio || (!tracks.is_empty() && station.next.is_some()) {
+		return Ok(Outcome { tracks, recovered: false, filtered });
 	}
-	Ok(Outcome { tracks, recovered: false, filtered })
+	if let Some(from) = station.radio_from.clone() {
+		if let Ok(mut result) = catalog_page(station, src, &from, None, known_artists, hidden) {
+			result.filtered += filtered;
+			return Ok(result);
+		}
+	}
+	if !tracks.is_empty() {
+		return Ok(Outcome { tracks, recovered: false, filtered });
+	}
+	Err("Couldn't find more songs for this radio. Check your connection or try a different song.".into())
+}
+
+fn catalog_page(station: &mut Station, src: &dyn Source, seed: &str, next: Option<&str>, known: &HashSet<String>, hidden: &dyn Fn(&Track) -> bool) -> Result<Outcome, String> {
+	let page = src.catalog_radio(seed, next)?;
+	let original = (station.seed.kind == SeedKind::Track).then(|| station.seed.id.clone());
+	let (tracks, filtered) = station.take(page.tracks, known, &|t| t.id == seed || original.as_deref() == Some(t.id.as_str()) || hidden(t));
+	if tracks.is_empty() {
+		return Err("Radio: no more songs right now".into());
+	}
+	station.radio_from = Some(seed.to_owned());
+	station.catalog = true;
+	station.next = page.next;
+	Ok(Outcome { tracks, recovered: true, filtered })
 }
 
 /// More songs. An expired or failing continuation doesn't end the station: it starts a fresh radio
 /// from the last song played (or the seed) and skips everything it already played.
 pub fn more(station: &mut Station, src: &dyn Source, known_artists: &HashSet<String>, hidden: &dyn Fn(&Track) -> bool) -> Result<Outcome, String> {
 	let from = station.radio_from.clone().or_else(|| station.last_track.clone()).or_else(|| (station.seed.kind == SeedKind::Track).then(|| station.seed.id.clone()));
+	if station.catalog {
+		if let Some(f) = &from {
+			let next = station.next.clone();
+			if let Some(next) = next {
+				if let Ok(page) = catalog_page(station, src, f, Some(&next), known_artists, hidden) {
+					return Ok(page);
+				}
+			}
+			if let Some(last) = station.last_track.clone().filter(|last| last != f) {
+				return catalog_page(station, src, &last, None, known_artists, hidden);
+			}
+		}
+		return Err("Radio: no more songs right now".into());
+	}
 	let mut recovered = false;
 	let mut filtered = 0;
 	// A continuation, then up to two fresh starts (the last song played, then the radio's own seed).
@@ -292,6 +345,11 @@ pub fn more(station: &mut Station, src: &dyn Source, known_artists: &HashSet<Str
 				last_err = e;
 				recovered = true;
 			}
+		}
+	}
+	if let Some(seed) = from.or_else(|| station.last_track.clone()) {
+		if let Ok(page) = catalog_page(station, src, &seed, None, known_artists, hidden) {
+			return Ok(page);
 		}
 	}
 	station.next = None;
@@ -351,6 +409,7 @@ pub fn feedback(station: &mut Station, track: &Track, kind: Feedback, now: u64) 
 		Feedback::MoreLikeThis => {
 			station.radio_from = Some(track.id.clone());
 			station.next = None;
+			station.catalog = false;
 			"retuned"
 		}
 	}
@@ -437,6 +496,7 @@ pub struct StationView {
 	pub seed: Seed,
 	pub mix: Mix,
 	pub saved: bool,
+	pub catalog: bool,
 	pub played: u32,
 	pub skips: u32,
 	pub blocked: usize,
@@ -449,6 +509,7 @@ pub fn view(s: &Station, all: &Stations) -> StationView {
 		seed: s.seed.clone(),
 		mix: s.mix,
 		saved: all.is_saved(&s.id),
+		catalog: s.catalog,
 		played: s.played,
 		skips: s.skips,
 		blocked: s.blocked_tracks.len() + s.blocked_artists.len(),
@@ -499,6 +560,18 @@ impl Source for Live<'_> {
 	fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String> {
 		Ok(self.api.playlist(playlist_id, None)?.tracks)
 	}
+
+	fn catalog_radio(&self, video_id: &str, continuation: Option<&str>) -> Result<RadioPage, String> {
+		let seed = self.api.video(video_id)?;
+		let artist = seed.artist.trim();
+		let query = if artist.is_empty() || artist == "Unknown artist" { &seed.title } else { artist };
+		let page = self.api.search(&format!("{query} music"), crate::api::Filter::Songs, continuation)?;
+		let tracks = page.items.into_iter().filter_map(|item| match item {
+			crate::model::Item::Track(t) if !t.live && t.id != video_id => Some(t),
+			_ => None,
+		}).collect();
+		Ok(RadioPage { tracks, next: page.next })
+	}
 }
 
 #[cfg(test)]
@@ -518,6 +591,7 @@ mod tests {
 		artist: Vec<Track>,
 		playlist: Vec<Track>,
 		playlist_radio: Vec<Track>,
+		catalog_pages: Vec<(Option<String>, RadioPage)>,
 		calls: RefCell<Vec<String>>,
 	}
 
@@ -532,6 +606,11 @@ mod tests {
 				.find(|(v, c, ..)| v == video_id && c.as_deref() == continuation)
 				.map(|(_, _, tracks, next)| RadioPage { tracks: tracks.clone(), next: next.clone() })
 				.ok_or_else(|| "No radio for this song".into())
+		}
+		fn catalog_radio(&self, _: &str, continuation: Option<&str>) -> Result<RadioPage, String> {
+			let page = self.catalog_pages.iter().find(|(cursor, _)| cursor.as_deref() == continuation)
+				.map(|(_, page)| RadioPage { tracks: page.tracks.clone(), next: page.next.clone() });
+			page.ok_or_else(|| "No catalog results".into())
 		}
 		fn playlist_radio(&self, _: &str) -> Result<RadioPage, String> {
 			Ok(RadioPage { tracks: self.playlist_radio.clone(), next: None })
@@ -553,6 +632,24 @@ mod tests {
 	}
 
 	const NONE: fn(&Track) -> bool = |_| false;
+
+	#[test]
+	fn unavailable_radio_falls_back_to_catalog_and_paginates_without_repeats() {
+		let src = Fake {
+			catalog_pages: vec![
+				(None, RadioPage { tracks: vec![t("s", "Seed"), t("a", "A"), t("a", "A"), t("hidden", "H")], next: Some("search-page".into()) }),
+				(Some("search-page".into()), RadioPage { tracks: vec![t("a", "A"), t("b", "B")], next: None }),
+			],
+			..Default::default()
+		};
+		let mut station = Station::new(seed(SeedKind::Track, "s"), Mix::Balanced, 0);
+		let known = HashSet::new();
+		let hidden = |t: &Track| t.id == "hidden";
+		assert_eq!(ids(&start(&mut station, &src, None, &known, &hidden).unwrap()), ["a"]);
+		assert!(station.catalog);
+		assert_eq!(ids(&more(&mut station, &src, &known, &hidden).unwrap()), ["b"]);
+		assert_eq!(&*src.calls.borrow(), &["s/-"], "catalog cursors never go to YouTube Music");
+	}
 
 	#[test]
 	fn continuation_pages_never_repeat_a_song() {

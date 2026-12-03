@@ -24,6 +24,7 @@ struct State {
 	store: Store,
 	settings: SettingsStore,
 	stations: StationStore,
+	station_epoch: u64,
 	sync: crate::sync::SyncStore,
 }
 
@@ -41,7 +42,7 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> Result<R, CoreError>) -> Result<R, CoreError> {
 	let mut guard = state();
-	let s = guard.get_or_insert_with(|| State { api: Api::new(DEFAULT_BASE), queue: Queue::default(), store: Store::in_memory(), settings: SettingsStore::in_memory(), stations: StationStore::in_memory(), sync: crate::sync::SyncStore::in_memory() });
+	let s = guard.get_or_insert_with(|| State { api: Api::new(DEFAULT_BASE), queue: Queue::default(), store: Store::in_memory(), settings: SettingsStore::in_memory(), stations: StationStore::in_memory(), station_epoch: 0, sync: crate::sync::SyncStore::in_memory() });
 	f(s)
 }
 
@@ -99,7 +100,7 @@ fn known_artists(lib: &crate::library::Library) -> std::collections::HashSet<Str
 }
 
 /// Runs a station step without holding the lock (it goes to the network), then stores the result.
-fn station_step(station: Station, step: impl FnOnce(&mut Station, &crate::stations::Live, &std::collections::HashSet<String>, &dyn Fn(&Track) -> bool) -> Result<crate::stations::Outcome, String>) -> Result<Value, CoreError> {
+fn station_step(station: Station, epoch: u64, step: impl FnOnce(&mut Station, &crate::stations::Live, &std::collections::HashSet<String>, &dyn Fn(&Track) -> bool) -> Result<crate::stations::Outcome, String>) -> Result<Value, CoreError> {
 	let (api, known, settings) = with_state(|s| Ok((s.api.clone(), known_artists(&s.store.lib), s.settings.settings.clone())))?;
 	let mut station = station;
 	let disliked: std::collections::HashSet<String> = with_state(|s| Ok(s.store.lib.disliked.iter().map(|t| t.id.clone()).collect()))?;
@@ -119,6 +120,9 @@ fn station_step(station: Station, step: impl FnOnce(&mut Station, &crate::statio
 		}
 	}
 	with_state(|s| {
+		if s.station_epoch != epoch {
+			return Err(CoreError::from("Radio selection changed"));
+		}
 		s.stations.stations.set_current(station);
 		s.stations.stations.sync_saved();
 		s.stations.save()?;
@@ -159,10 +163,10 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			*DATA_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
 			let base = opt_str(a, "baseUrl").unwrap_or(DEFAULT_BASE).to_string();
 			let mut guard = state();
-			let queue = guard.take().map(|s| s.queue).unwrap_or_default();
+			let (queue, station_epoch) = guard.take().map(|s| (s.queue, s.station_epoch.wrapping_add(1))).unwrap_or_default();
 			let mut api = Api::new(&base);
 			api.region = opt_str(a, "region").unwrap_or("").chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect::<String>().to_uppercase();
-			*guard = Some(State { api, queue, store: Store::open(Path::new(&dir)), settings: SettingsStore::open(Path::new(&dir)), stations: StationStore::open(Path::new(&dir)), sync: crate::sync::SyncStore::open(Path::new(&dir)) });
+			*guard = Some(State { api, queue, store: Store::open(Path::new(&dir)), settings: SettingsStore::open(Path::new(&dir)), stations: StationStore::open(Path::new(&dir)), station_epoch, sync: crate::sync::SyncStore::open(Path::new(&dir)) });
 			Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "baseUrl": base }))
 		}
 
@@ -208,7 +212,10 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			let mix: crate::stations::Mix = arg::<Option<crate::stations::Mix>>(a, "mix")?.unwrap_or_default();
 			let own: Option<Vec<Track>> = arg(a, "tracks")?;
 			// Starting a station you've had before keeps its tuning and blocked songs.
-			let known = with_state(|s| Ok(s.stations.stations.find(&crate::stations::station_id(seed.kind, &seed.id))))?;
+			let (known, epoch) = with_state(|s| {
+				s.station_epoch = s.station_epoch.wrapping_add(1);
+				Ok((s.stations.stations.find(&crate::stations::station_id(seed.kind, &seed.id)), s.station_epoch))
+			})?;
 			let station = match known {
 				Some(mut st) => {
 					st.seen.clear();
@@ -221,19 +228,26 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 				}
 				None => Station::new(seed, mix, Store::now()),
 			};
-			station_step(station, |st, src, known, hidden| crate::stations::start(st, src, own, known, hidden))
+			station_step(station, epoch, |st, src, known, hidden| crate::stations::start(st, src, own, known, hidden))
 		}
 		"station.resume" => {
 			let id: String = arg(a, "id")?;
-			let mut st = with_state(|s| s.stations.stations.find(&id).ok_or_else(|| CoreError::invalid("That station isn't saved anymore")))?;
+			let (mut st, epoch) = with_state(|s| {
+				let st = s.stations.stations.find(&id).ok_or_else(|| CoreError::invalid("That station isn't saved anymore"))?;
+				s.station_epoch = s.station_epoch.wrapping_add(1);
+				Ok((st, s.station_epoch))
+			})?;
 			st.seen.clear();
 			st.next = None;
 			let own: Option<Vec<Track>> = arg(a, "tracks")?;
-			station_step(st, |st, src, known, hidden| crate::stations::start(st, src, own, known, hidden))
+			station_step(st, epoch, |st, src, known, hidden| crate::stations::start(st, src, own, known, hidden))
 		}
 		"station.more" => {
-			let st = with_state(|s| s.stations.stations.current.clone().ok_or_else(|| CoreError::invalid("No station is playing")))?;
-			station_step(st, |st, src, known, hidden| crate::stations::more(st, src, known, hidden))
+			let (st, epoch) = with_state(|s| {
+				let st = s.stations.stations.current.clone().ok_or_else(|| CoreError::invalid("No station is playing"))?;
+				Ok((st, s.station_epoch))
+			})?;
+			station_step(st, epoch, |st, src, known, hidden| crate::stations::more(st, src, known, hidden))
 		}
 		"station.feedback" => {
 			let (t, kind): (Track, crate::stations::Feedback) = (arg(a, "track")?, arg(a, "kind")?);
@@ -275,6 +289,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			})
 		}
 		"station.stop" => with_state(|s| {
+			s.station_epoch = s.station_epoch.wrapping_add(1);
 			s.stations.stations.stop();
 			s.stations.save()?;
 			stations_view(s)
@@ -302,14 +317,24 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			let tracks: Vec<Track> = arg(a, "tracks")?;
 			let start: usize = arg::<Option<usize>>(a, "start")?.unwrap_or(0);
 			let shuffle: bool = arg::<Option<bool>>(a, "shuffle")?.unwrap_or(false);
+			let radio = arg::<Option<bool>>(a, "radio")?.unwrap_or(false);
 			let remember = arg::<Option<bool>>(a, "remember")?.unwrap_or(false);
 			with_state(|s| {
 				if remember {
 					remember_queue(s)?;
 				}
 				s.queue.set(tracks, start, shuffle);
+				if radio { s.queue.set_repeat(crate::queue::Repeat::Off); }
 				to_value(s.queue.view())
 			})
+		}
+		"queue.restoreSnapshot" => {
+			let tracks: Vec<Track> = arg(a, "tracks")?;
+			let position: usize = arg::<Option<usize>>(a, "position")?.unwrap_or(0);
+			let shuffle: bool = arg::<Option<bool>>(a, "shuffle")?.unwrap_or(false);
+			let repeat: crate::queue::Repeat = arg::<Option<crate::queue::Repeat>>(a, "repeat")?.unwrap_or_default();
+			let original_order: Option<Vec<usize>> = arg(a, "originalOrder")?;
+			queue_op(|q| q.restore(tracks, position, shuffle, repeat, original_order))
 		}
 		"queue.next" => {
 			let user = arg::<Option<bool>>(a, "user")?.unwrap_or(true);
@@ -337,12 +362,17 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		}
 		"queue.addAll" => {
 			let ts: Vec<Track> = arg(a, "tracks")?;
-			queue_op(|q| {
+			let expected: Option<u64> = arg(a, "expectedGeneration")?;
+			with_state(|s| {
+				if expected.is_some_and(|generation| generation != s.queue.generation()) {
+					return Err(CoreError::from("The queue was replaced before these tracks could be added."));
+				}
 				for t in ts {
-					if !q.add(t) {
+					if !s.queue.add(t) {
 						break;
 					}
 				}
+				to_value(s.queue.view())
 			})
 		}
 		"queue.playNext" => {
@@ -772,8 +802,26 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 			Ok(json!({ "removed": had }))
 		}),
 		"sync.now" => {
-			let (api, mut state, local, library_before, settings_before) = with_state(|s| {
-				let local = crate::backup::export(&s.store.lib, &s.settings.settings, env!("CARGO_PKG_VERSION"), Store::now());
+			let (api, mut state, local, before_library, before_settings) = with_state(|s| {
+				let mut local = crate::backup::export(&s.store.lib, &s.settings.settings, env!("CARGO_PKG_VERSION"), Store::now());
+				if let Some(lib) = local.get_mut("library") {
+					for field in ["favorites", "disliked"] {
+						if let Some(items) = lib.get_mut(field).and_then(Value::as_array_mut) {
+							items.retain(|v| !v.get("id").and_then(Value::as_str).unwrap_or("").starts_with("local:"));
+						}
+					}
+					if let Some(playlists) = lib.get_mut("playlists").and_then(Value::as_array_mut) {
+						let local_only: std::collections::HashSet<String> = s.store.lib.playlists.iter()
+							.filter(|p| p.source.as_deref() == Some("local-only:sync-deletion") && p.tracks.iter().all(|t| t.id.starts_with("local:")))
+							.map(crate::backup::playlist_id).collect();
+						playlists.retain(|p| !local_only.contains(p.get("id").and_then(Value::as_str).unwrap_or("")));
+						for p in playlists {
+							if let Some(items) = p.get_mut("items").and_then(Value::as_array_mut) {
+								items.retain(|v| !v.get("id").and_then(Value::as_str).unwrap_or("").starts_with("local:"));
+							}
+						}
+					}
+				}
 				Ok((s.api.clone(), s.sync.state.clone(), local, s.store.lib.clone(), s.settings.settings.clone()))
 			})?;
 			let state_before = state.clone();
@@ -795,8 +843,11 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 				}
 			};
 			with_state(|s| {
-				if s.sync.state != state_before || s.store.lib != library_before || s.settings.settings != settings_before {
-					return Err(CoreError::from("The library or sync settings changed during sync. Try again."));
+				if s.sync.state != state_before {
+					return Err(CoreError::from("Sync settings changed during sync. Try again."));
+				}
+				if s.store.lib != before_library || s.settings.settings != before_settings {
+					return Err(CoreError::from("Your library changed during sync. Try again to include the latest changes."));
 				}
 				if out.changed {
 					crate::sync::apply(&out.merged, &mut s.store, &mut s.settings.settings)?;
@@ -982,6 +1033,13 @@ mod tests {
 		assert_eq!(q["data"]["tracks"][2]["id"], "ccccccccccc");
 		assert_eq!(call("queue.next", json!({}))["data"]["current"]["id"], "ccccccccccc");
 		assert_eq!(call("queue.repeat", json!({}))["data"]["repeat"], "all");
+		assert_eq!(call("queue.repeat", json!({}))["data"]["repeat"], "one");
+		let q = call("queue.set", json!({ "tracks": [track("aaaaaaaaaaa"), track("bbbbbbbbbbb")] }));
+		assert_eq!(q["data"]["repeat"], "one", "ordinary selections keep Repeat");
+		let q = call("queue.set", json!({ "tracks": [track("aaaaaaaaaaa"), track("bbbbbbbbbbb")], "radio": true }));
+		assert_eq!(q["data"]["repeat"], "off");
+		assert_eq!(call("queue.next", json!({ "user": false }))["data"]["current"]["id"], "bbbbbbbbbbb");
+
 
 		let fav = call("library.favorite", json!({ "track": track("aaaaaaaaaaa") }));
 		assert_eq!(fav["data"]["result"], true);
@@ -1057,6 +1115,65 @@ mod tests {
 		assert_eq!(call("sync.get", json!({}))["data"]["code"], code, "the code survives a restart");
 		assert_eq!(call("sync.off", json!({}))["data"]["removed"], true);
 		assert_eq!(call("sync.get", json!({}))["data"]["enabled"], false);
+		let restored = call("queue.restoreSnapshot", json!({
+			"tracks": [track("bbbbbbbbbbb"), track("aaaaaaaaaaa")], "position": 1, "shuffle": true, "repeat": "all", "originalOrder": [1,0]
+		}));
+		assert_eq!(restored["data"]["current"]["id"], "aaaaaaaaaaa");
+		assert_eq!(restored["data"]["tracks"][0]["id"], "bbbbbbbbbbb");
+		assert_eq!(restored["data"]["shuffle"], true);
+		assert_eq!(restored["data"]["repeat"], "all");
+		let unshuffled = call("queue.shuffle", json!({}));
+		assert_eq!(unshuffled["data"]["tracks"][0]["id"], "aaaaaaaaaaa");
+		assert_eq!(unshuffled["data"]["current"]["id"], "aaaaaaaaaaa");
+
+		// A delayed vault must not overwrite edits or undo turning sync off.
+		for turn_off in [false, true] {
+			use std::io::{Read, Write};
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let base = format!("http://{}", listener.local_addr().unwrap());
+			let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+			let (release_tx, release_rx) = std::sync::mpsc::channel();
+			let server = std::thread::spawn(move || {
+				for idx in 0..2 {
+					let (mut stream, _) = listener.accept().unwrap();
+					stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+					let mut bytes = Vec::new();
+					let mut buf = [0; 4096];
+					loop {
+						let n = stream.read(&mut buf).unwrap();
+						if n == 0 { break; }
+						bytes.extend_from_slice(&buf[..n]);
+						if let Some(end) = bytes.windows(4).position(|x| x == b"\r\n\r\n") {
+							let head = String::from_utf8_lossy(&bytes[..end]);
+							let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse::<usize>().ok())).unwrap_or(0);
+							if bytes.len() >= end + 4 + len { break; }
+						}
+					}
+					if idx == 0 { arrived_tx.send(()).unwrap(); release_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(); }
+					let (status, body) = if idx == 0 { (404, r#"{"ok":false}"#) } else { (200, r#"{"ok":true,"data":{"version":1}}"#) };
+					write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+				}
+			});
+			call("init", json!({"dataDir": dir.to_string_lossy(), "baseUrl": base}));
+			call("sync.setCode", json!({"code": &code}));
+			let syncing = std::thread::spawn(|| call("sync.now", json!({})));
+			arrived_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+			if turn_off {
+				assert_eq!(call("sync.off", json!({}))["ok"], true);
+			} else {
+				assert_eq!(call("library.favorite", json!({"track": track("ccccccccccc")}))["ok"], true);
+			}
+			release_tx.send(()).unwrap();
+			let result = syncing.join().unwrap();
+			server.join().unwrap();
+			assert_eq!(result["ok"], false, "{result}");
+			if turn_off {
+				assert_eq!(call("sync.get", json!({}))["data"]["enabled"], false);
+			} else {
+				assert!(call("library.get", json!({}))["data"]["favorites"].as_array().unwrap().iter().any(|t| t["id"] == "ccccccccccc"));
+			}
+		}
+
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

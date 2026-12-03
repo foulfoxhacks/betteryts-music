@@ -188,6 +188,7 @@ data class SavedQueue(val savedAt: Long, val count: Int, val current: Track?, va
 }
 
 data class QueueState(
+    val generation: Long = 0,
     val tracks: List<Track> = emptyList(),
     val position: Int = -1,
     val current: Track? = null,
@@ -200,6 +201,7 @@ data class QueueState(
 ) {
     companion object {
         fun from(o: JSONObject) = QueueState(
+            generation = o.optLong("generation"),
             tracks = Track.list(o.optJSONArray("tracks")),
             position = o.optInt("position", -1),
             current = o.optJSONObject("current")?.let(Track::from),

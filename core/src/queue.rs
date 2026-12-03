@@ -4,11 +4,11 @@
 //! `items`) and `pos` is where we are in it. Shuffle only reorders what's still to come, so the
 //! history above the current track stays put, and turning shuffle off restores the added order.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::Track;
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Repeat {
 	#[default]
@@ -47,6 +47,7 @@ impl Rng {
 
 #[derive(Debug, Clone)]
 pub struct Queue {
+	generation: u64,
 	items: Vec<Track>,
 	order: Vec<usize>,
 	pos: usize,
@@ -59,7 +60,11 @@ pub struct Queue {
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueView {
+	/// Process-local identity of the queue; unchanged by edits within it.
+	pub generation: u64,
 	pub tracks: Vec<Track>,
+	/// Positions in play order, sorted by the original insertion order.
+	pub original_order: Vec<usize>,
 	/// Index of the current track in `tracks`; -1 when the queue is empty.
 	pub position: i64,
 	pub current: Option<Track>,
@@ -79,7 +84,11 @@ impl Default for Queue {
 
 impl Queue {
 	pub fn new(rng: Rng) -> Self {
-		Queue { items: Vec::new(), order: Vec::new(), pos: 0, shuffle: false, repeat: Repeat::Off, rng }
+		Queue { generation: 0, items: Vec::new(), order: Vec::new(), pos: 0, shuffle: false, repeat: Repeat::Off, rng }
+	}
+
+	pub(crate) fn generation(&self) -> u64 {
+		self.generation
 	}
 
 	pub fn current(&self) -> Option<&Track> {
@@ -88,6 +97,7 @@ impl Queue {
 
 	/// Replaces the queue. `start` is an index into `tracks`.
 	pub fn set(&mut self, tracks: Vec<Track>, start: usize, shuffle: bool) {
+		self.generation = self.generation.wrapping_add(1);
 		self.items = tracks.into_iter().take(MAX_QUEUE).collect();
 		self.order = (0..self.items.len()).collect();
 		self.shuffle = shuffle;
@@ -106,7 +116,25 @@ impl Queue {
 		}
 	}
 
+	/// Restores a previously persisted play-order snapshot without reshuffling it.
+	pub fn restore(&mut self, tracks: Vec<Track>, position: usize, shuffle: bool, repeat: Repeat, original_order: Option<Vec<usize>>) {
+		self.generation = self.generation.wrapping_add(1);
+		let mut ranks = original_order.unwrap_or_default();
+		let count = tracks.len().min(MAX_QUEUE);
+		let mut check = ranks.clone();
+		check.sort_unstable();
+		if check != (0..count).collect::<Vec<_>>() { ranks = (0..count).collect(); }
+		let tracks: Vec<Track> = tracks.into_iter().take(count).collect();
+		self.items = ranks.iter().map(|&i| tracks[i].clone()).collect();
+		self.order = vec![0; count];
+		for (original, &play) in ranks.iter().enumerate() { self.order[play] = original; }
+		self.pos = position.min(count.saturating_sub(1));
+		self.shuffle = shuffle;
+		self.repeat = repeat;
+	}
+
 	pub fn clear(&mut self) {
+		self.generation = self.generation.wrapping_add(1);
 		self.items.clear();
 		self.order.clear();
 		self.pos = 0;
@@ -245,6 +273,10 @@ impl Queue {
 		self.shuffle
 	}
 
+	pub(crate) fn set_repeat(&mut self, repeat: Repeat) {
+		self.repeat = repeat;
+	}
+
 	pub fn cycle_repeat(&mut self) -> Repeat {
 		self.repeat = match self.repeat {
 			Repeat::Off => Repeat::All,
@@ -257,7 +289,11 @@ impl Queue {
 	pub fn view(&self) -> QueueView {
 		let tracks: Vec<Track> = self.order.iter().map(|&i| self.items[i].clone()).collect();
 		let empty = tracks.is_empty();
+		let mut original_order: Vec<usize> = (0..self.order.len()).collect();
+		original_order.sort_by_key(|&i| self.order[i]);
 		QueueView {
+			generation: self.generation,
+			original_order,
 			position: if empty { -1 } else { self.pos as i64 },
 			current: self.current().cloned(),
 			has_next: !empty && (self.pos + 1 < tracks.len() || self.repeat != Repeat::Off),

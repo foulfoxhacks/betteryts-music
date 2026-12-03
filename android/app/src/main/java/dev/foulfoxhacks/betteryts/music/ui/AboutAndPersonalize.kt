@@ -77,7 +77,9 @@ fun PersonalizeSection(vm: AppViewModel) {
         }
         Text("“A” uses the theme's own accent.", Modifier.padding(horizontal = 16.dp), color = Brand.Muted, fontSize = 11.sp)
         SwitchRow("Album colours", "The accent follows the cover of the song that's playing.", vm.albumColors) { vm.updateAlbumColors(it) }
-        SwitchRow("Autoplay", "When the queue ends, a station keeps the music going.", vm.autoplay) { vm.updateAutoplay(it) }
+        SwitchRow("Autoplay opened links", "Start playback when you open a song link.", vm.autoplayLinks) { vm.updateAutoplayLinks(it) }
+        SwitchRow("Play next automatically", "Advance to the next song when the current one ends.", vm.autoNext) { vm.updateAutoNext(it) }
+        SwitchRow("Continue with radio", "Find more songs when your queue is running out.", vm.autoplay) { vm.updateAutoplay(it) }
         Text("Open the app on", Modifier.padding(start = 16.dp, top = 6.dp), color = Brand.Muted, fontSize = 13.sp)
         Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(Tab.Home to "Home", Tab.Explore to "Explore", Tab.Library to "Library").forEach { (t, label) ->
