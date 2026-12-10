@@ -16,7 +16,7 @@ serde_json = "1"
 # rustls + webpki-roots: no OpenSSL to cross-compile, and the same TLS stack on every ABI.
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 jni = "0.21"
-snow = "0.9"
+snow = "0.10"
 # BetterYTS Sync (sync.rs): the same AES-256-GCM + SHA-256 scheme as the website's web/sync.js.
 aes-gcm = "0.10"
 sha2 = "0.10"

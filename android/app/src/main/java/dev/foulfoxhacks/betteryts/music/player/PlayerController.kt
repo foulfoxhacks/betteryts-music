@@ -281,7 +281,15 @@ class PlayerController(context: Context) {
                 pendingJs.clear()
             }
         }
-        addJavascriptInterface(Bridge(), "Bridge")
+        val bridge = Bridge()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            // Only the player page itself (top frame, our origin) may report events.
+            WebViewCompat.addWebMessageListener(this, "BTM", setOf(PlayerHtml.ORIGIN)) { _, message, sourceOrigin, isMainFrame, _ ->
+                if (isMainFrame && sourceOrigin.toString().trimEnd('/') == PlayerHtml.ORIGIN) bridge.dispatch(message.data)
+            }
+        } else {
+            addJavascriptInterface(bridge, "Bridge")
+        }
         // Background play: when the app is hidden the WebView reports the page as hidden, and the
         // embed may pause itself. In YouTube's embed frame only, keep reporting "visible".
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -426,6 +434,21 @@ class PlayerController(context: Context) {
 
     /** Called from the page's JavaScript on a binder thread; everything hops to the main thread. */
     private inner class Bridge {
+        /** A `["method", args…]` message from the BTM channel; unknown or malformed ones are dropped. */
+        fun dispatch(data: String?) {
+            val a = runCatching { org.json.JSONArray(data ?: return) }.getOrNull() ?: return
+            when (a.optString(0)) {
+                "onReady" -> onReady()
+                "onState" -> onState(a.optInt(1, -2).takeIf { it in -1..5 } ?: return)
+                "onCaptions" -> onCaptions(a.optString(1, "[]").take(20_000))
+                "onError" -> onError(a.optInt(1))
+                "onTime" -> {
+                    val t = a.optDouble(1); val d = a.optDouble(2)
+                    if (t.isFinite() && d.isFinite() && t >= 0 && d >= 0) onTime(t, d)
+                }
+            }
+        }
+
         @JavascriptInterface
         fun onReady() = main.post {
             Log.i(TAG, "player ready")

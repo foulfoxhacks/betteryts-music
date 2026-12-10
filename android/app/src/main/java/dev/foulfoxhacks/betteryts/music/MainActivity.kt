@@ -123,8 +123,14 @@ class MainActivity : ComponentActivity() {
         val data = intent?.data
         // A BTLink invite: betterytsmusic://link?i=btlink:1:…
         if (intent?.action == Intent.ACTION_VIEW && data?.scheme == "betterytsmusic" && data.host == "link") {
-            vm.joinLan(data.toString())
-            vm.lanOpen = true
+            // Any web page can open this link, so ask first: the host controls what plays here.
+            val host = data.getQueryParameter("i")?.removePrefix("btlink:1:")?.substringBeforeLast(':').orEmpty().take(64)
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Join this link?")
+                .setMessage("Play in sync with the BetterYTS device at ${host.ifBlank { "an unknown address" }} on your network. It will control what plays here until you leave.")
+                .setPositiveButton("Join") { _, _ -> vm.joinLan(data.toString()); vm.lanOpen = true }
+                .setNegativeButton("Cancel", null)
+                .show()
             return
         }
         if (intent?.action == Intent.ACTION_VIEW && data?.scheme == "betterytsmusic" && data.host == "oauth" && data.path == "/spotify") {

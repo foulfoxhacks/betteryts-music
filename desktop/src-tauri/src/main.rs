@@ -5,6 +5,11 @@
 //!
 //! The UI is served from http://localhost:<port> rather than the webview's custom scheme: YouTube's
 //! embedded player refuses pages without an http(s) origin and referrer (player error 153).
+//!
+//! Security: the page on that port can call the core, so the app serves it itself (`serve_ui`) and
+//! only ever loads a port it holds on both 127.0.0.1 and ::1; another program squatting the port
+//! is skipped instead of being loaded. Requests with a foreign Host header (DNS rebinding) are
+//! refused, and the window can't navigate anywhere but the app's own page and YouTube's player.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -21,9 +26,99 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
-const PORT: u16 = 47821;
+/// First choice for the UI's port (the page's saved preferences live under this origin), then the
+/// next few if another program holds it.
+const PORTS: std::ops::Range<u16> = 47821..47841;
 
 struct Media(Mutex<Option<MediaControls>>);
+
+/// Discord Rich Presence: the connected client and the Application ID it was made for.
+struct Discord(Mutex<Option<(String, discord_rich_presence::DiscordIpcClient)>>);
+
+/// Discord Application ID baked in at build time (BTM_DISCORD_CLIENT_ID); users can paste their own.
+fn default_discord_id() -> &'static str {
+	option_env!("BTM_DISCORD_CLIENT_ID").unwrap_or("")
+}
+
+#[tauri::command]
+fn discord_default_id() -> String {
+	default_discord_id().to_string()
+}
+
+/// Shows "Listening to <song>" on the user's Discord profile (opt-in, Settings › Integrations).
+#[tauri::command]
+async fn discord_update(state: tauri::State<'_, Discord>, client_id: String, title: String, artist: String, art: Option<String>, track_id: String, position: f64, duration: f64, playing: bool) -> Result<(), String> {
+	use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+	let id = if client_id.trim().is_empty() { default_discord_id().to_string() } else { client_id.trim().to_string() };
+	if id.is_empty() || id.len() > 24 || !id.bytes().all(|b| b.is_ascii_digit()) {
+		return Err("Discord needs an Application ID (a number from discord.com/developers)".into());
+	}
+	let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+	if guard.as_ref().map(|(cid, _)| cid != &id).unwrap_or(true) {
+		if let Some((_, mut old)) = guard.take() {
+			let _ = old.close();
+		}
+		let mut c = DiscordIpcClient::new(&id);
+		c.connect().map_err(|_| "Discord isn't running (or doesn't allow other apps' activity)".to_string())?;
+		*guard = Some((id, c));
+	}
+	let clip = |s: &str, n: usize| -> String {
+		let t: String = s.chars().take(n).collect();
+		if t.chars().count() < 2 { format!("{t}  ") } else { t }
+	};
+	let (title, artist) = (clip(&title, 120), clip(&artist, 120));
+	let url = format!("https://music.youtube.com/watch?v={}", track_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(11).collect::<String>());
+	let mut assets = activity::Assets::new().large_text(title.as_str());
+	let art = art.filter(|a| a.starts_with("https://") && a.len() < 256);
+	if let Some(a) = art.as_deref() {
+		assets = assets.large_image(a);
+	}
+	let mut act = activity::Activity::new()
+		.activity_type(activity::ActivityType::Listening)
+		.status_display_type(activity::StatusDisplayType::Details)
+		.details(title.as_str())
+		.state(artist.as_str())
+		.assets(assets)
+		.buttons(vec![activity::Button::new("Play on YouTube Music", url.as_str())]);
+	if playing && duration > 0.0 {
+		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+		let start = now - (position.max(0.0) * 1000.0) as i64;
+		act = act.timestamps(activity::Timestamps::new().start(start).end(start + (duration * 1000.0) as i64));
+	}
+	let result = guard.as_mut().map(|(_, c)| c.set_activity(act)).unwrap_or(Ok(()));
+	if result.is_err() {
+		// Discord restarted or closed: reconnect next time.
+		*guard = None;
+		return Err("Lost the connection to Discord".into());
+	}
+	Ok(())
+}
+
+#[tauri::command]
+fn discord_clear(state: tauri::State<'_, Discord>) {
+	use discord_rich_presence::DiscordIpc;
+	if let Some((_, mut c)) = state.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
+		let _ = c.clear_activity();
+		let _ = c.close();
+	}
+}
+
+/// For streamers (OBS text source): writes "Artist - Title" to now-playing.txt in the app's data
+/// folder, or removes the file when turned off. Returns the file's path.
+#[tauri::command]
+fn now_playing_file(app: AppHandle, on: bool, text: String) -> Result<String, String> {
+	let path = app.path().app_data_dir().map_err(|e| e.to_string())?.join("now-playing.txt");
+	if on {
+		if let Some(dir) = path.parent() {
+			std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+		}
+		let clean: String = text.chars().filter(|c| !c.is_control()).take(300).collect();
+		std::fs::write(&path, clean).map_err(|e| e.to_string())?;
+	} else {
+		let _ = std::fs::remove_file(&path);
+	}
+	Ok(path.to_string_lossy().into_owned())
+}
 
 /// Desktop behaviour the UI switches (Settings › Desktop).
 struct Behaviour {
@@ -100,7 +195,7 @@ async fn open_backup(app: AppHandle) -> Result<Option<String>, String> {
 /// Opens an https link in the default browser (only https, and only the hosts the app links to).
 #[tauri::command]
 fn open_link(app: AppHandle, url: String) -> Result<(), String> {
-	let ok = url.starts_with("https://") && ["yts.foulfoxhacks.dev", "music.youtube.com", "www.youtube.com", "listenbrainz.org", "github.com"].iter().any(|h| url.trim_start_matches("https://").split('/').next() == Some(h));
+	let ok = url.starts_with("https://") && ["yts.foulfoxhacks.dev", "music.youtube.com", "www.youtube.com", "listenbrainz.org", "github.com", "discord.com"].iter().any(|h| url.trim_start_matches("https://").split('/').next() == Some(h));
 	if !ok {
 		return Err("Not an address the app opens".into());
 	}
@@ -294,6 +389,77 @@ fn on_menu(app: &AppHandle, id: &str) {
 	}
 }
 
+/// The main window may show the app's own page, YouTube's embedded player (WebKitGTK asks about
+/// iframe navigations too) and blank frames. Nothing else.
+fn allowed_navigation(u: &tauri::Url, port: u16) -> bool {
+	match u.scheme() {
+		"http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1")) && u.port() == Some(port),
+		"https" => matches!(u.host_str(), Some("www.youtube-nocookie.com" | "www.youtube.com")) && (u.path().starts_with("/embed/") || u.path() == "/iframe_api" || u.path().starts_with("/s/")),
+		"about" => u.as_str() == "about:blank" || u.as_str() == "about:srcdoc",
+		_ => false,
+	}
+}
+
+/// Serves the UI's files on the first port in `PORTS` that this process can hold on both
+/// 127.0.0.1 and ::1 ("localhost" may resolve to either, so a squatter on one of them must not win).
+fn serve_ui(app: &tauri::App) -> Result<u16, Box<dyn std::error::Error>> {
+	use std::net::TcpListener;
+	let resolver = std::sync::Arc::new(app.asset_resolver());
+	for port in PORTS {
+		let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) else { continue };
+		let v6 = match TcpListener::bind(("::1", port)) {
+			Ok(l) => Some(l),
+			// Someone else holds ::1 on this port: skip it.
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse || e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+			// No IPv6 on this machine: nobody can squat ::1 either.
+			Err(_) => None,
+		};
+		for listener in std::iter::once(v4).chain(v6) {
+			let server = tiny_http::Server::from_listener(listener, None).map_err(|e| e.to_string())?;
+			let resolver = resolver.clone();
+			std::thread::spawn(move || {
+				for req in server.incoming_requests() {
+					let resp = ui_response(&resolver, port, req.method(), req.url(), req.headers());
+					let _ = req.respond(resp);
+				}
+			});
+		}
+		return Ok(port);
+	}
+	Err("No free local port for the BetterYTS Music window (47821-47840 are all in use)".into())
+}
+
+fn ui_response<R: tauri::Runtime>(resolver: &tauri::AssetResolver<R>, port: u16, method: &tiny_http::Method, url: &str, headers: &[tiny_http::Header]) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+	let text = |code: u16, msg: &str| tiny_http::Response::from_string(msg).with_status_code(code);
+	// DNS rebinding: a web page can point its own hostname at 127.0.0.1, but it can't fake Host.
+	let host_ok = headers.iter().find(|h| h.field.equiv("Host")).map(|h| {
+		let v = h.value.as_str();
+		v == format!("localhost:{port}") || v == format!("127.0.0.1:{port}")
+	});
+	if host_ok != Some(true) {
+		return text(403, "Forbidden");
+	}
+	if *method != tiny_http::Method::Get && *method != tiny_http::Method::Head {
+		return text(405, "Method not allowed");
+	}
+	let path = url.split(['?', '#']).next().unwrap_or("/");
+	let Some(asset) = resolver.get(path.to_string()) else { return text(404, "Not found") };
+	let mut resp = tiny_http::Response::from_data(asset.bytes);
+	let mut add = |k: &str, v: &str| {
+		if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+			resp.add_header(h);
+		}
+	};
+	add("Content-Type", &asset.mime_type);
+	if let Some(csp) = &asset.csp_header {
+		add("Content-Security-Policy", csp);
+	}
+	add("Cache-Control", "no-cache");
+	add("X-Content-Type-Options", "nosniff");
+	add("Cross-Origin-Resource-Policy", "same-origin");
+	resp
+}
+
 fn main() {
 	tauri::Builder::default()
 		// A second launch focuses the running window instead (the UI's port is fixed).
@@ -314,19 +480,31 @@ fn main() {
 				.build(),
 		)
 		.plugin(tauri_plugin_opener::init())
-		.plugin(tauri_plugin_localhost::Builder::new(PORT).build())
 		.manage(Media(Mutex::new(None)))
+		.manage(Discord(Mutex::new(None)))
 		.manage(Behaviour { close_to_tray: AtomicBool::new(false), notify: AtomicBool::new(true), mini: AtomicBool::new(false), last_title: Mutex::new(String::new()) })
-		.invoke_handler(tauri::generate_handler![core_call, media_update, set_behaviour, set_mini, save_backup, open_backup, open_link, set_autostart, get_autostart, set_global_hotkeys])
+		.invoke_handler(tauri::generate_handler![core_call, media_update, set_behaviour, set_mini, save_backup, open_backup, open_link, set_autostart, get_autostart, set_global_hotkeys, discord_update, discord_clear, discord_default_id, now_playing_file])
 		.on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
 		.setup(|app| {
 			let dir = app.path().app_data_dir()?;
 			std::fs::create_dir_all(&dir)?;
 			let init = serde_json::json!({ "dataDir": dir.to_string_lossy(), "region": "" }).to_string();
 			betteryts_core::bridge::dispatch("init", &init);
-			let url = format!("http://localhost:{PORT}").parse().expect("valid url");
+			let port = serve_ui(app)?;
+			let origin = format!("http://localhost:{port}");
+			let url = origin.parse().expect("valid url");
 			let menu = menu_bar(app.handle())?;
+			let opener = app.handle().clone();
 			let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+				.on_navigation(move |u| allowed_navigation(u, port))
+				// Links that try to open a window (the player's YouTube logo, "Watch on YouTube") go
+				// to the browser when they're https YouTube links; everything else is dropped.
+				.on_new_window(move |u, _| {
+					if u.scheme() == "https" && matches!(u.host_str(), Some("www.youtube.com" | "youtube.com" | "music.youtube.com" | "youtu.be")) {
+						let _ = opener.opener().open_url(u.as_str(), None::<&str>);
+					}
+					tauri::webview::NewWindowResponse::Deny
+				})
 				.title("BetterYTS Music")
 				.inner_size(1200.0, 780.0)
 				.min_inner_size(820.0, 560.0)

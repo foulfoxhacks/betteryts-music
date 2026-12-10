@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older. Secrets (sync code, link identity, ListenBrainz/Spotify/Google tokens, room
+     keys) never leave the device in backups; the library does. -->
+<full-backup-content>
+    <include domain="file" path="." />
+    <include domain="sharedpref" path="." />
+        <exclude domain="file" path="sync.json" />
+        <exclude domain="file" path="history-sync.json" />
+        <exclude domain="file" path="btlink_identity" />
+        <exclude domain="file" path="settings.json" />
+        <exclude domain="sharedpref" path="google_account.xml" />
+        <exclude domain="sharedpref" path="spotify_oauth.xml" />
+        <exclude domain="sharedpref" path="rooms.xml" />
+</full-backup-content>

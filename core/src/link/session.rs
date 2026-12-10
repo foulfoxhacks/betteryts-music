@@ -27,7 +27,7 @@ struct Session {
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 pub fn format_invite(addr: SocketAddr, room: &RoomKey) -> String {
-	format!("btlink:1:{}:{}:{}", addr.ip(), addr.port(), room.to_hex())
+	format!("btlink:1:{addr}:{}", room.to_hex())
 }
 
 /// Accepts the raw invite or a `betterytsmusic://link?i=…` link.
@@ -38,10 +38,19 @@ pub fn parse_invite(text: &str) -> Option<(SocketAddr, RoomKey)> {
 	let rest = t.strip_prefix("btlink:1:")?;
 	let (addr, key) = rest.rsplit_once(':')?;
 	let addr: SocketAddr = addr.parse().ok()?;
-	if addr.ip().is_unspecified() || addr.port() == 0 {
+	if addr.port() == 0 || !is_local_network(addr.ip()) {
 		return None;
 	}
 	Some((addr, RoomKey::from_hex(key)?))
+}
+
+/// Link is for the same network only: private, link-local or loopback addresses. An invite naming
+/// a public address (say, from a malicious web page) would hand playback control to a stranger.
+pub fn is_local_network(ip: std::net::IpAddr) -> bool {
+	match ip {
+		std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback() || (v.octets()[0] == 100 && (v.octets()[1] & 0xC0) == 64),
+		std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+	}
 }
 
 /// This device's LAN address (no packet is sent: connecting a UDP socket only picks a route).
@@ -197,6 +206,17 @@ mod tests {
 		assert_eq!(parse_invite(&link).unwrap().1, room);
 		assert!(parse_invite("btlink:1:0.0.0.0:47830:00").is_none());
 		assert!(parse_invite("https://example.org").is_none());
+	}
+
+	#[test]
+	fn invites_must_be_local() {
+		let room = RoomKey([0xab; 32]);
+		for ok in ["192.168.1.20:4", "10.1.2.3:4", "172.16.0.9:4", "169.254.1.1:4", "127.0.0.1:4", "100.64.0.1:4", "[fd00::1]:4", "[fe80::1]:4"] {
+			assert!(parse_invite(&format_invite(ok.parse().unwrap(), &room)).is_some(), "{ok}");
+		}
+		for bad in ["8.8.8.8:4", "203.0.113.5:4", "0.0.0.0:4", "[2001:db8::1]:4", "192.168.1.20:0"] {
+			assert!(parse_invite(&format_invite(bad.parse().unwrap(), &room)).is_none(), "{bad}");
+		}
 	}
 
 	#[test]

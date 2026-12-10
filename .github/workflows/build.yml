@@ -27,6 +27,10 @@ jobs:
       - name: Test Rust core
         working-directory: core
         run: cargo test --locked
+      - name: Check desktop UI scripts
+        run: |
+          for f in desktop/ui/*.js; do node --check "$f"; done
+          node --test desktop/ui/player-errors.test.mjs
 
   android:
     name: Android (sideload + Play)
