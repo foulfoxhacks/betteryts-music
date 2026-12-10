@@ -488,7 +488,15 @@ fn main() {
 		.setup(|app| {
 			let dir = app.path().app_data_dir()?;
 			std::fs::create_dir_all(&dir)?;
-			let init = serde_json::json!({ "dataDir": dir.to_string_lossy(), "region": "" }).to_string();
+			#[allow(unused_mut)]
+			let mut init = serde_json::json!({ "dataDir": dir.to_string_lossy(), "region": "" });
+			// Development builds only: BTM_API_BASE points the app at a local or staging Worker.
+			// Release builds always use the production API.
+			#[cfg(debug_assertions)]
+			if let Ok(base) = std::env::var("BTM_API_BASE") {
+				init["baseUrl"] = serde_json::Value::String(base);
+			}
+			let init = init.to_string();
 			betteryts_core::bridge::dispatch("init", &init);
 			let port = serve_ui(app)?;
 			let origin = format!("http://localhost:{port}");
