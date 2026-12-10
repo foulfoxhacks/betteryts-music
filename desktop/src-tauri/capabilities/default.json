@@ -1,8 +1,30 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The app's own page (served from 127.0.0.1) may call the core and media-control commands.",
-  "windows": ["main"],
-  "remote": { "urls": ["http://localhost:*"] },
-  "permissions": ["core:default"]
+  "description": "The app's own page (served from http://localhost) may call the app's commands and the event API. Nothing else gets IPC.",
+  "windows": [
+    "main"
+  ],
+  "remote": {
+    "urls": [
+      "http://localhost:*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "allow-core-call",
+    "allow-media-update",
+    "allow-set-behaviour",
+    "allow-set-mini",
+    "allow-save-backup",
+    "allow-open-backup",
+    "allow-open-link",
+    "allow-set-autostart",
+    "allow-get-autostart",
+    "allow-set-global-hotkeys",
+    "allow-discord-update",
+    "allow-discord-clear",
+    "allow-discord-default-id",
+    "allow-now-playing-file"
+  ]
 }

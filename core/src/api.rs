@@ -573,7 +573,7 @@ mod tests {
 	#[test]
 	#[ignore = "live API"]
 	fn live_repeat_requests_are_served_from_the_cache() {
-		let api = Api::new(DEFAULT_BASE);
+		let api = Api::new(&std::env::var("BETTERYTS_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string()));
 		api.search("lofi hip hop", Filter::Songs, None).unwrap();
 		let before = Instant::now();
 		let again = api.clone().search("lofi hip hop", Filter::Songs, None).unwrap();
@@ -643,7 +643,7 @@ mod tests {
 	#[test]
 	#[ignore]
 	fn live_api() {
-		let api = Api::new(DEFAULT_BASE);
+		let api = Api::new(&std::env::var("BETTERYTS_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string()));
 		let page = api.search("lofi hip hop", Filter::Songs, None).unwrap();
 		assert!(page.items.iter().any(|i| matches!(i, Item::Track(_))), "songs search returns tracks");
 		assert!(!api.suggest("lofi").unwrap().is_empty());

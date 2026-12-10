@@ -1512,10 +1512,11 @@ async function onboarding(step = 0) {
 }
 
 // ---------- top bar: search with suggestions and link paste ----------
-let suggestTimer = 0, suggestSel = -1;
+let suggestTimer = 0, suggestSel = -1, suggestGen = 0;
 const looksLikeLink = (q) => /youtu|foulfoxhacks\.dev/.test(q);
 async function runSearch(q) {
   q = q.trim(); if (!q) return;
+  clearTimeout(suggestTimer); suggestGen++; // suggestions still on their way mustn't reopen the list
   $('suggest').hidden = true;
   if (looksLikeLink(q)) {
     try {
@@ -1532,12 +1533,12 @@ async function runSearch(q) {
 }
 $('q').addEventListener('input', () => {
   clearTimeout(suggestTimer); suggestSel = -1;
-  const q = $('q').value.trim();
+  const q = $('q').value.trim(), gen = ++suggestGen;
   if (!q || looksLikeLink(q)) { $('suggest').hidden = true; return; }
   suggestTimer = setTimeout(async () => {
     try {
       const list = await core('suggest', { query: q });
-      if ($('q').value.trim() !== q) return;
+      if (gen !== suggestGen || $('q').value.trim() !== q || document.activeElement !== $('q')) return;
       const ul = $('suggest'); ul.replaceChildren(...list.slice(0, 8).map((s) => el('li', { text: s, onmousedown: (e) => { e.preventDefault(); $('q').value = s; runSearch(s); } })));
       ul.hidden = !list.length;
     } catch (e) { $('suggest').hidden = true; }

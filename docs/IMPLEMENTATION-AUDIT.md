@@ -183,6 +183,11 @@ Both apps classify YouTube IFrame errors the same way (desktop: `desktop/ui/play
   page some other program serves), checks the `Host` header, serves only bundled files, GET/HEAD only,
   `nosniff`, same-origin resource policy. Navigation is limited to the app and YouTube's embed paths;
   other windows are refused or opened in the browser (YouTube links only).
+- Desktop IPC: the page is a remote origin to Tauri, so each app command is declared in `build.rs` and
+  allowed in `capabilities/default.json`; nothing else (YouTube's frames included) gets IPC.
+  `ipc-permissions.test.mjs` keeps the UI, `generate_handler!`, `build.rs` and the capability in step.
+  Before this fix every desktop build refused all core calls ("core_call not allowed"), which a run of the
+  real app with the real core caught.
 - BTLink invites: only local-network addresses and a non-zero port are accepted; IPv6 invites work.
 - Android: YouTube bridge uses an origin-locked message channel where WebView supports it, and validates
   every message; joining a room from a link asks first; tokens, keys and sync secrets are excluded from
