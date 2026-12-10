@@ -102,6 +102,7 @@ class PlayerController(context: Context) {
 
     /** Skip silent stretches in songs stored on the phone. */
     var skipSilence = false
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         set(value) {
             field = value
             exoPlayer?.skipSilenceEnabled = value
@@ -159,6 +160,7 @@ class PlayerController(context: Context) {
     private var local = false
     private var exoPlayer: ExoPlayer? = null
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun exo(): ExoPlayer = exoPlayer ?: ExoPlayer.Builder(appContext)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
         .setHandleAudioBecomingNoisy(true)
@@ -201,6 +203,7 @@ class PlayerController(context: Context) {
                 Player.STATE_BUFFERING -> move(PlayState.Buffering, "device: buffering")
                 Player.STATE_READY -> if (!p.isPlaying) move(PlayState.Ready, "device: ready")
                 Player.STATE_IDLE -> move(PlayState.Idle, "device: idle")
+                Player.STATE_ENDED -> Unit // handled below
             }
             if (state == Player.STATE_ENDED) {
                 move(PlayState.Ended, "device: ended")

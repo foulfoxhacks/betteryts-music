@@ -69,6 +69,9 @@ jobs:
         env:
           BTM_VERSION_CODE: ${{ github.run_number }}
         run: ./gradlew --no-daemon assembleSideloadDebug assemblePlayDebug
+      - name: Android lint (errors fail the build)
+        working-directory: android
+        run: ./gradlew --no-daemon lintSideloadDebug lintPlayDebug
       # Every build of main is also published as a release: signed APK and Play bundle.
       - name: Restore release signing key (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

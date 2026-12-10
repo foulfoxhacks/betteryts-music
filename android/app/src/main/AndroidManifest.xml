@@ -64,8 +64,9 @@
                 <data android:scheme="betterytsmusic" android:host="link" />
             </intent-filter>
 
-            <!-- Offer to open YouTube Music and BetterYTS links. -->
-            <intent-filter>
+            <!-- Offer to open YouTube Music and BetterYTS links (a chooser entry, not a verified app link:
+                 music.youtube.com isn't ours to verify). -->
+            <intent-filter tools:ignore="AppLinkUrlError,AppLinkWarning">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
