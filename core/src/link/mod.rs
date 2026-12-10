@@ -162,13 +162,14 @@ impl Endpoint {
 		Endpoint { identity, room, name: name.chars().take(64).collect(), role, locked: false, pending: HashMap::new(), sessions: HashMap::new(), out: VecDeque::new(), events: VecDeque::new(), session_counter: seed | 1 }
 	}
 
-	fn builder(&self) -> snow::Builder<'_> {
-		snow::Builder::new(NOISE.parse().expect("valid pattern")).local_private_key(&self.identity.private).psk(3, &self.room.0)
+	fn builder(&self) -> Result<snow::Builder<'_>, String> {
+		let b = snow::Builder::new(NOISE.parse().expect("valid pattern")).local_private_key(&self.identity.private).map_err(|e| e.to_string())?;
+		b.psk(3, &self.room.0).map_err(|e| e.to_string())
 	}
 
 	/// Member: start joining the host at `host`.
 	pub fn connect(&mut self, host: SocketAddr, now: i64) -> Result<(), String> {
-		let mut hs = self.builder().build_initiator().map_err(|e| e.to_string())?;
+		let mut hs = self.builder()?.build_initiator().map_err(|e| e.to_string())?;
 		let mut buf = [0u8; MAX_DATAGRAM];
 		let n = hs.write_message(&[], &mut buf).map_err(|e| e.to_string())?;
 		self.session_counter = self.session_counter.wrapping_mul(2_654_435_761).wrapping_add(now as u32) | 1;
@@ -283,7 +284,7 @@ impl Endpoint {
 		if self.sessions.contains_key(&k) || self.pending.len() >= MAX_PENDING || self.sessions.len() >= MAX_PEERS {
 			return;
 		}
-		let Ok(mut hs) = self.builder().build_responder() else { return };
+		let Some(Ok(mut hs)) = self.builder().ok().map(|b| b.build_responder()) else { return };
 		let mut tmp = [0u8; MAX_DATAGRAM];
 		if hs.read_message(body, &mut tmp).is_err() {
 			return;

@@ -5,6 +5,11 @@
 //!
 //! The UI is served from http://localhost:<port> rather than the webview's custom scheme: YouTube's
 //! embedded player refuses pages without an http(s) origin and referrer (player error 153).
+//!
+//! Security: the page on that port can call the core, so the app serves it itself (`serve_ui`) and
+//! only ever loads a port it holds on both 127.0.0.1 and ::1; another program squatting the port
+//! is skipped instead of being loaded. Requests with a foreign Host header (DNS rebinding) are
+//! refused, and the window can't navigate anywhere but the app's own page and YouTube's player.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -21,7 +26,9 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
-const PORT: u16 = 47821;
+/// First choice for the UI's port (the page's saved preferences live under this origin), then the
+/// next few if another program holds it.
+const PORTS: std::ops::Range<u16> = 47821..47841;
 
 struct Media(Mutex<Option<MediaControls>>);
 
@@ -294,6 +301,77 @@ fn on_menu(app: &AppHandle, id: &str) {
 	}
 }
 
+/// The main window may show the app's own page, YouTube's embedded player (WebKitGTK asks about
+/// iframe navigations too) and blank frames. Nothing else.
+fn allowed_navigation(u: &tauri::Url, port: u16) -> bool {
+	match u.scheme() {
+		"http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1")) && u.port() == Some(port),
+		"https" => matches!(u.host_str(), Some("www.youtube-nocookie.com" | "www.youtube.com")) && (u.path().starts_with("/embed/") || u.path() == "/iframe_api" || u.path().starts_with("/s/")),
+		"about" => u.as_str() == "about:blank" || u.as_str() == "about:srcdoc",
+		_ => false,
+	}
+}
+
+/// Serves the UI's files on the first port in `PORTS` that this process can hold on both
+/// 127.0.0.1 and ::1 ("localhost" may resolve to either, so a squatter on one of them must not win).
+fn serve_ui(app: &tauri::App) -> Result<u16, Box<dyn std::error::Error>> {
+	use std::net::TcpListener;
+	let resolver = std::sync::Arc::new(app.asset_resolver());
+	for port in PORTS {
+		let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) else { continue };
+		let v6 = match TcpListener::bind(("::1", port)) {
+			Ok(l) => Some(l),
+			// Someone else holds ::1 on this port: skip it.
+			Err(e) if e.kind() == std::io::ErrorKind::AddrInUse || e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+			// No IPv6 on this machine: nobody can squat ::1 either.
+			Err(_) => None,
+		};
+		for listener in std::iter::once(v4).chain(v6) {
+			let server = tiny_http::Server::from_listener(listener, None).map_err(|e| e.to_string())?;
+			let resolver = resolver.clone();
+			std::thread::spawn(move || {
+				for req in server.incoming_requests() {
+					let resp = ui_response(&resolver, port, req.method(), req.url(), req.headers());
+					let _ = req.respond(resp);
+				}
+			});
+		}
+		return Ok(port);
+	}
+	Err("No free local port for the BetterYTS Music window (47821-47840 are all in use)".into())
+}
+
+fn ui_response<R: tauri::Runtime>(resolver: &tauri::AssetResolver<R>, port: u16, method: &tiny_http::Method, url: &str, headers: &[tiny_http::Header]) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+	let text = |code: u16, msg: &str| tiny_http::Response::from_string(msg).with_status_code(code);
+	// DNS rebinding: a web page can point its own hostname at 127.0.0.1, but it can't fake Host.
+	let host_ok = headers.iter().find(|h| h.field.equiv("Host")).map(|h| {
+		let v = h.value.as_str();
+		v == format!("localhost:{port}") || v == format!("127.0.0.1:{port}")
+	});
+	if host_ok != Some(true) {
+		return text(403, "Forbidden");
+	}
+	if *method != tiny_http::Method::Get && *method != tiny_http::Method::Head {
+		return text(405, "Method not allowed");
+	}
+	let path = url.split(['?', '#']).next().unwrap_or("/");
+	let Some(asset) = resolver.get(path.to_string()) else { return text(404, "Not found") };
+	let mut resp = tiny_http::Response::from_data(asset.bytes);
+	let mut add = |k: &str, v: &str| {
+		if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+			resp.add_header(h);
+		}
+	};
+	add("Content-Type", &asset.mime_type);
+	if let Some(csp) = &asset.csp_header {
+		add("Content-Security-Policy", csp);
+	}
+	add("Cache-Control", "no-cache");
+	add("X-Content-Type-Options", "nosniff");
+	add("Cross-Origin-Resource-Policy", "same-origin");
+	resp
+}
+
 fn main() {
 	tauri::Builder::default()
 		// A second launch focuses the running window instead (the UI's port is fixed).
@@ -314,7 +392,6 @@ fn main() {
 				.build(),
 		)
 		.plugin(tauri_plugin_opener::init())
-		.plugin(tauri_plugin_localhost::Builder::new(PORT).build())
 		.manage(Media(Mutex::new(None)))
 		.manage(Behaviour { close_to_tray: AtomicBool::new(false), notify: AtomicBool::new(true), mini: AtomicBool::new(false), last_title: Mutex::new(String::new()) })
 		.invoke_handler(tauri::generate_handler![core_call, media_update, set_behaviour, set_mini, save_backup, open_backup, open_link, set_autostart, get_autostart, set_global_hotkeys])
@@ -324,9 +401,21 @@ fn main() {
 			std::fs::create_dir_all(&dir)?;
 			let init = serde_json::json!({ "dataDir": dir.to_string_lossy(), "region": "" }).to_string();
 			betteryts_core::bridge::dispatch("init", &init);
-			let url = format!("http://localhost:{PORT}").parse().expect("valid url");
+			let port = serve_ui(app)?;
+			let origin = format!("http://localhost:{port}");
+			let url = origin.parse().expect("valid url");
 			let menu = menu_bar(app.handle())?;
+			let opener = app.handle().clone();
 			let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+				.on_navigation(move |u| allowed_navigation(u, port))
+				// Links that try to open a window (the player's YouTube logo, "Watch on YouTube") go
+				// to the browser when they're https YouTube links; everything else is dropped.
+				.on_new_window(move |u, _| {
+					if u.scheme() == "https" && matches!(u.host_str(), Some("www.youtube.com" | "youtube.com" | "music.youtube.com" | "youtu.be")) {
+						let _ = opener.opener().open_url(u.as_str(), None::<&str>);
+					}
+					tauri::webview::NewWindowResponse::Deny
+				})
 				.title("BetterYTS Music")
 				.inner_size(1200.0, 780.0)
 				.min_inner_size(820.0, 560.0)

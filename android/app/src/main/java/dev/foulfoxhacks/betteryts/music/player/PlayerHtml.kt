@@ -22,6 +22,12 @@ object PlayerHtml {
 <body>
 <div id="p"></div>
 <script>
+  // Events go to the app through BTM, a message channel Android only opens for this page's own
+  // origin in the top frame (YouTube's and its ad frames can't reach it). Very old WebViews fall
+  // back to the Bridge object.
+  if (window.BTM) {
+    window.Bridge = new Proxy({}, { get: function (_, name) { return function () { BTM.postMessage(JSON.stringify([name].concat([].slice.call(arguments)))); }; } });
+  }
   var player = null, ready = false, pending = null, rate = 1, vol = 100, cc = null, ccDefault = null;
   // Captions on by default (Settings): show the viewer's language whenever a video has it.
   function captionsDefault(lang) { ccDefault = lang || null; }
