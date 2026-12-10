@@ -32,6 +32,91 @@ const PORTS: std::ops::Range<u16> = 47821..47841;
 
 struct Media(Mutex<Option<MediaControls>>);
 
+/// Discord Rich Presence: the connected client and the Application ID it was made for.
+struct Discord(Mutex<Option<(String, discord_rich_presence::DiscordIpcClient)>>);
+
+/// Discord Application ID baked in at build time (BTM_DISCORD_CLIENT_ID); users can paste their own.
+fn default_discord_id() -> &'static str {
+	option_env!("BTM_DISCORD_CLIENT_ID").unwrap_or("")
+}
+
+#[tauri::command]
+fn discord_default_id() -> String {
+	default_discord_id().to_string()
+}
+
+/// Shows "Listening to <song>" on the user's Discord profile (opt-in, Settings › Integrations).
+#[tauri::command]
+async fn discord_update(state: tauri::State<'_, Discord>, client_id: String, title: String, artist: String, art: Option<String>, track_id: String, position: f64, duration: f64, playing: bool) -> Result<(), String> {
+	use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+	let id = if client_id.trim().is_empty() { default_discord_id().to_string() } else { client_id.trim().to_string() };
+	if id.is_empty() || id.len() > 24 || !id.bytes().all(|b| b.is_ascii_digit()) {
+		return Err("Discord needs an Application ID (a number from discord.com/developers)".into());
+	}
+	let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+	if guard.as_ref().map(|(cid, _)| cid != &id).unwrap_or(true) {
+		if let Some((_, mut old)) = guard.take() {
+			let _ = old.close();
+		}
+		let mut c = DiscordIpcClient::new(&id);
+		c.connect().map_err(|_| "Discord isn't running (or doesn't allow other apps' activity)".to_string())?;
+		*guard = Some((id, c));
+	}
+	let clip = |s: &str, n: usize| -> String {
+		let t: String = s.chars().take(n).collect();
+		if t.chars().count() < 2 { format!("{t}  ") } else { t }
+	};
+	let (title, artist) = (clip(&title, 120), clip(&artist, 120));
+	let url = format!("https://music.youtube.com/watch?v={}", track_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(11).collect::<String>());
+	let mut assets = activity::Assets::new().large_text(title.as_str());
+	let art = art.filter(|a| a.starts_with("https://") && a.len() < 256);
+	if let Some(a) = art.as_deref() {
+		assets = assets.large_image(a);
+	}
+	let mut act = activity::Activity::new()
+		.activity_type(activity::ActivityType::Listening)
+		.status_display_type(activity::StatusDisplayType::Details)
+		.details(title.as_str())
+		.state(artist.as_str())
+		.assets(assets)
+		.buttons(vec![activity::Button::new("Play on YouTube Music", url.as_str())]);
+	if playing && duration > 0.0 {
+		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+		let start = now - (position.max(0.0) * 1000.0) as i64;
+		act = act.timestamps(activity::Timestamps::new().start(start).end(start + (duration * 1000.0) as i64));
+	}
+	let result = guard.as_mut().map(|(_, c)| c.set_activity(act)).unwrap_or(Ok(()));
+	if result.is_err() {
+		// Discord restarted or closed: reconnect next time.
+		*guard = None;
+		return Err("Lost the connection to Discord".into());
+	}
+	Ok(())
+}
+
+#[tauri::command]
+fn discord_clear(state: tauri::State<'_, Discord>) {
+	use discord_rich_presence::DiscordIpc;
+	if let Some((_, mut c)) = state.0.lock().unwrap_or_else(|p| p.into_inner()).take() {
+		let _ = c.clear_activity();
+		let _ = c.close();
+	}
+}
+
+/// For streamers (OBS text source): writes "Artist - Title" to now-playing.txt in the app's data
+/// folder, or removes the file when turned off. Returns the file's path.
+#[tauri::command]
+fn now_playing_file(app: AppHandle, on: bool, text: String) -> Result<String, String> {
+	let path = app.path().app_data_dir().map_err(|e| e.to_string())?.join("now-playing.txt");
+	if on {
+		let clean: String = text.chars().filter(|c| !c.is_control()).take(300).collect();
+		std::fs::write(&path, clean).map_err(|e| e.to_string())?;
+	} else {
+		let _ = std::fs::remove_file(&path);
+	}
+	Ok(path.to_string_lossy().into_owned())
+}
+
 /// Desktop behaviour the UI switches (Settings › Desktop).
 struct Behaviour {
 	close_to_tray: AtomicBool,
@@ -107,7 +192,7 @@ async fn open_backup(app: AppHandle) -> Result<Option<String>, String> {
 /// Opens an https link in the default browser (only https, and only the hosts the app links to).
 #[tauri::command]
 fn open_link(app: AppHandle, url: String) -> Result<(), String> {
-	let ok = url.starts_with("https://") && ["yts.foulfoxhacks.dev", "music.youtube.com", "www.youtube.com", "listenbrainz.org", "github.com"].iter().any(|h| url.trim_start_matches("https://").split('/').next() == Some(h));
+	let ok = url.starts_with("https://") && ["yts.foulfoxhacks.dev", "music.youtube.com", "www.youtube.com", "listenbrainz.org", "github.com", "discord.com"].iter().any(|h| url.trim_start_matches("https://").split('/').next() == Some(h));
 	if !ok {
 		return Err("Not an address the app opens".into());
 	}
@@ -393,8 +478,9 @@ fn main() {
 		)
 		.plugin(tauri_plugin_opener::init())
 		.manage(Media(Mutex::new(None)))
+		.manage(Discord(Mutex::new(None)))
 		.manage(Behaviour { close_to_tray: AtomicBool::new(false), notify: AtomicBool::new(true), mini: AtomicBool::new(false), last_title: Mutex::new(String::new()) })
-		.invoke_handler(tauri::generate_handler![core_call, media_update, set_behaviour, set_mini, save_backup, open_backup, open_link, set_autostart, get_autostart, set_global_hotkeys])
+		.invoke_handler(tauri::generate_handler![core_call, media_update, set_behaviour, set_mini, save_backup, open_backup, open_link, set_autostart, get_autostart, set_global_hotkeys, discord_update, discord_clear, discord_default_id, now_playing_file])
 		.on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
 		.setup(|app| {
 			let dir = app.path().app_data_dir()?;

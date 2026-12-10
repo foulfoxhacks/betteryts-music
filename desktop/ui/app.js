@@ -158,6 +158,7 @@ $('seek').addEventListener('change', () => { seekTo(Number($('seek').value) / 10
 function seekTo(to) {
   if (lan?.role === 'member') lanSend({ type: 'seek', position: to });
   else if (ytReady && duration) { if (lan?.role === 'host') lanSend({ type: 'seek', position: to }, 60); yt.seekTo(to, true); }
+  discordKey = ''; setTimeout(pushExtras, 700); // Discord's progress bar follows the seek
 }
 
 // Exponential volume: the slider's position cubed, for fine control at low volume.
@@ -170,6 +171,8 @@ function applyVolume() {
 const nudgeVolume = (d) => { $('vol').value = String(Math.max(0, Math.min(1000, Number($('vol').value) + d))); applyVolume(); };
 $('vol').value = prefs.vol ?? 1000;
 $('vol').addEventListener('input', applyVolume);
+// Precise volume: the mouse wheel over the volume control or the player bar moves it 1% (Shift: 0.2%).
+for (const target of [$('vol').parentNode, $('bar')]) target.addEventListener('wheel', (e) => { e.preventDefault(); nudgeVolume((e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 2 : 10)); }, { passive: false });
 $('speed').value = prefs.speed || '1';
 $('speed').addEventListener('change', () => { prefs.speed = $('speed').value; savePrefs(); if (ytReady) yt.setPlaybackRate(Number($('speed').value)); });
 
@@ -262,6 +265,8 @@ async function onStarted() {
   if (pluginOn('sponsorblock')) core('plugin.segments', { id: t.id }).then((s) => { if (queue.current?.id === t.id) segments = s || []; }).catch(() => {});
   if (settings.scrobbling) core('scrobble.nowPlaying', { track: t }).catch(() => {});
   if (rtab === 'lyrics' || route.view === 'lyrics') loadLyrics(t);
+  ccFor = null; ccTrack = null;
+  if (prefs.captionsDefault) setTimeout(() => autoCaptions(t.id), 1500);
   scheduleSync();
 }
 function onEnded() { if (lan?.role === 'member') return; const id = queue.current?.id; if (!id || endedFor === id) return; endedFor = id; next(false); }
@@ -327,7 +332,7 @@ async function libOp(method, args, msg) {
 const toggleFav = (t) => libOp('library.favorite', { track: t }, (on) => on ? 'Added to Liked songs' : 'Removed from Liked songs');
 async function toggleDislike(t) {
   const on = await libOp('library.dislike', { track: t }, (on) => on ? 'Disliked: stations won\'t play it' : 'Dislike removed');
-  if (on && queue.current?.id === t.id) next(true);
+  if (on && queue.current?.id === t.id && prefs.dislikeSkips !== false) next(true);
 }
 async function addToPlaylist(tracks) {
   tracks = [tracks].flat();
@@ -424,6 +429,7 @@ const tracksOf = (page) => page.items.filter((i) => i.itemType === 'track');
 // ---------- now playing ----------
 function renderNow() {
   const t = queue.current;
+  applyArtLook();
   $('nowTitle').textContent = t ? t.title : 'Nothing playing';
   $('nowArtist').textContent = t ? t.artist : 'Pick a song, playlist or station';
   $('nowArtist').onclick = (e) => { e.preventDefault(); if (t?.artistId) go('artist', t.artistId); };
@@ -444,6 +450,102 @@ function renderNow() {
 function pushMedia() {
   const t = queue.current; if (!t) return;
   invoke('media_update', { title: t.title, artist: t.artist, art: art(t), playing, position, duration }).catch(() => {});
+  pushExtras();
+}
+
+// ---------- desktop extras (ideas from Pear Desktop's plugins) ----------
+// Discord "Listening to" status and a now-playing text file for OBS. Both are opt-in.
+let discordKey = '', discordWarned = false;
+function pushExtras() {
+  const t = queue.current;
+  if (prefs.discord && t) {
+    const key = `${t.id}|${playing}|${Math.round(duration)}`;
+    if (key !== discordKey) {
+      discordKey = key;
+      invoke('discord_update', { clientId: prefs.discordId || '', title: t.title, artist: t.artist, art: art(t), trackId: t.id, position, duration, playing })
+        .then(() => { discordWarned = false; })
+        .catch((e) => { discordKey = ''; if (!discordWarned) { discordWarned = true; toast(`Discord: ${e}`); } });
+    }
+  }
+  if (prefs.nowPlayingFile && t) invoke('now_playing_file', { on: true, text: `${t.artist} - ${t.title}` }).catch(() => {});
+}
+
+// Album colours (the accent follows the cover) and ambient mode (the cover glows behind the panel).
+let lookKey = '';
+function applyArtLook() {
+  const t = queue.current, src = t ? art(t) : '';
+  const key = `${t?.id}|${!!prefs.ambient}|${!!prefs.albumColor}|${settings.theme}`;
+  if (key === lookKey) return;
+  lookKey = key;
+  document.body.classList.toggle('ambient', !!prefs.ambient && !!t);
+  $('right').style.setProperty('--art', prefs.ambient && src ? `url("${src.replace(/["\\\n]/g, '')}")` : 'none');
+  const root = document.documentElement.style;
+  if (!prefs.albumColor || !t) { root.removeProperty('--accent'); return; }
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    if (queue.current?.id !== t.id) return;
+    try {
+      const c = document.createElement('canvas'); c.width = c.height = 24;
+      const g = c.getContext('2d'); g.drawImage(img, 0, 0, 24, 24);
+      const d = g.getImageData(0, 0, 24, 24).data;
+      // The most colourful part of the cover, weighted by saturation, made readable on dark and light.
+      let r = 0, gr = 0, b = 0, w = 0;
+      for (let i = 0; i < d.length; i += 4) { const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2]); const s = mx ? (mx - mn) / mx : 0; const k = s * s * (mx / 255) + 0.001; r += d[i] * k; gr += d[i + 1] * k; b += d[i + 2] * k; w += k; }
+      const [h, sat] = rgbToHsl(r / w, gr / w, b / w);
+      const light = document.documentElement.dataset.theme === 'daylight';
+      root.setProperty('--accent', `hsl(${Math.round(h)} ${Math.round(Math.max(sat, 0.55) * 100)}% ${light ? 38 : 62}%)`);
+    } catch (e) { root.removeProperty('--accent'); /* cover not readable: keep the theme's colour */ }
+  };
+  img.src = src;
+}
+function rgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+  if (mx === mn) return [0, 0, l];
+  const d = mx - mn, s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+  const h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+
+// Captions: the embed's own caption tracks, picked from the Info tab or switched on by default.
+let ccFor = null, ccTrack = null;
+function captionList() { try { return yt?.getOption?.('captions', 'tracklist') || []; } catch (e) { return []; } }
+function setCaptions(code) {
+  if (!ytReady) return;
+  try {
+    if (code) { yt.loadModule('captions'); yt.setOption('captions', 'track', { languageCode: code }); } else yt.unloadModule('captions');
+    ccTrack = code || null;
+  } catch (e) { toast('Captions aren\'t available for this song'); }
+}
+function autoCaptions(id) {
+  if (!ytReady || queue.current?.id !== id || ccFor === id) return;
+  ccFor = id;
+  try { yt.loadModule('captions'); } catch (e) { return; }
+  setTimeout(() => {
+    if (queue.current?.id !== id) return;
+    const lang = (prefs.captionsLang || navigator.language || 'en').slice(0, 2).toLowerCase();
+    const list = captionList(), pick = list.find((c) => (c.languageCode || '').toLowerCase().startsWith(lang));
+    if (pick) setCaptions(pick.languageCode); else { try { yt.unloadModule('captions'); } catch (e) { /* none */ } }
+  }, 1200);
+}
+function captionsBox() {
+  const box = el('div', { class: 'row' });
+  let tries = 0;
+  const draw = () => {
+    const list = captionList();
+    if (!list.length) {
+      box.replaceChildren(el('button', { class: 'pill', text: tries ? 'Look again' : 'Captions…', onclick: () => { tries++; try { yt.loadModule('captions'); } catch (e) { /* not ready */ } box.replaceChildren(el('span', { class: 'small muted', text: 'Looking for captions…' })); setTimeout(draw, 1300); } }),
+        tries ? el('span', { class: 'small muted', text: 'This song has no captions.' }) : null);
+      return;
+    }
+    const sel = el('select', { 'aria-label': 'Captions' }, el('option', { value: '', text: 'Captions off' }), list.map((c) => el('option', { value: c.languageCode, text: c.displayName || c.languageName || c.languageCode })));
+    sel.value = ccTrack || '';
+    sel.onchange = () => setCaptions(sel.value);
+    box.replaceChildren(el('span', { class: 'small', text: 'Captions' }), sel);
+  };
+  draw();
+  return box;
 }
 
 // Right panel: Up next / Lyrics / Info.
@@ -470,7 +572,7 @@ function renderRight() {
       station ? el('p', { class: 'small', text: `Playing from the ${station.seed.title} station (${station.mix} mix).` }) : null);
     const counts = el('p', { class: 'small muted' });
     if (pluginOn('dislikes')) { counts.textContent = 'Loading like counts…'; core('plugin.dislikes', { id: t.id }).then((d) => { counts.textContent = `👍 ${d.likes ?? '?'} · 👎 ${d.dislikes ?? '?'} (Return YouTube Dislike)`; }).catch(() => { counts.textContent = 'Like counts unavailable.'; }); }
-    body.append(info, counts, el('div', { class: 'row' },
+    body.append(info, counts, captionsBox(), el('div', { class: 'row' },
       el('button', { class: 'pill', text: 'Open in YouTube Music', onclick: () => openLink(`https://music.youtube.com/watch?v=${encodeURIComponent(t.id)}`) }),
       t.artistId ? el('button', { class: 'pill', text: 'Artist page', onclick: () => go('artist', t.artistId) }) : null));
   }
@@ -509,7 +611,7 @@ function highlightLyrics() {
 
 // ---------- settings helpers ----------
 async function setPlugin(id, on) { try { settings = await core('plugins.set', { id, enabled: on }); scheduleSync(); } catch (e) { fail(e); } }
-function applyTheme() { document.documentElement.dataset.theme = settings.theme || 'betteryts'; }
+function applyTheme() { document.documentElement.dataset.theme = settings.theme || 'betteryts'; if (typeof applyArtLook === 'function') { lookKey = ''; applyArtLook(); } }
 function applyLayout() {
   document.body.classList.toggle('collapsed', !!prefs.collapsed);
   document.body.classList.toggle('noright', !!prefs.hideRight);
@@ -1047,7 +1149,9 @@ const views = {
       item('VRChat ProTV', 'Ready', 'Copy any of your playlists as a ProTV playlist for VRChat worlds (open a playlist › VRChat ProTV). Sending straight into a world uses the Android app.', null),
       item('Spotify import', 'Android app', 'Import Spotify playlists by matching each song on YouTube. Available in the Android app; your imports reach this computer through sync.', null),
       item('YouTube account import', 'Android app', 'Read-only import of your YouTube playlists and likes. Available in the Android app; syncs here.', null),
-      item('Discord Rich Presence', 'Planned', 'Show what you\'re listening to on Discord.', null),
+      discordItem(),
+      item('Now playing for streamers (OBS)', prefs.nowPlayingFile ? 'On' : 'Off', 'Writes “Artist - Title” to a text file that OBS (Text source › Read from file) or other stream tools can show.', 'nothing leaves this computer',
+        el('button', { text: prefs.nowPlayingFile ? 'Turn off' : 'Turn on', onclick: async () => { prefs.nowPlayingFile = !prefs.nowPlayingFile; savePrefs(); try { const path = await invoke('now_playing_file', { on: prefs.nowPlayingFile, text: queue.current ? `${queue.current.artist} - ${queue.current.title}` : '' }); if (prefs.nowPlayingFile) copy(path, 'On. File path copied'); else toast('Off'); } catch (e) { fail(e); } render(); } })),
       item('Last.fm', 'Planned', 'Scrobbling to Last.fm. ListenBrainz works today.', null),
     );
   },
@@ -1113,6 +1217,26 @@ async function editSmart() {
 // ---------- settings pages ----------
 const toggleRow = (title, desc, value, onChange) => { const b = el('input', { type: 'checkbox', 'aria-label': title }); b.checked = !!value; b.onchange = () => onChange(b.checked, b); return el('label', { class: 'setting' }, el('div', {}, el('b', { text: title }), desc ? el('p', { text: desc }) : null), b); };
 const actionRow = (title, desc, ...controls) => el('div', { class: 'setting' }, el('div', {}, el('b', { text: title }), desc ? el('p', { text: desc }) : null), el('div', { class: 'row' }, controls));
+function discordItem() {
+  const id = el('input', { type: 'text', placeholder: 'Discord Application ID (numbers)', value: prefs.discordId || '', inputmode: 'numeric', style: 'width:260px' });
+  id.onchange = () => { prefs.discordId = id.value.replace(/\D/g, '').slice(0, 24); id.value = prefs.discordId; savePrefs(); discordKey = ''; pushExtras(); };
+  return el('div', { class: 'panel', style: 'margin-bottom:12px' },
+    el('div', { class: 'row' }, el('b', { style: 'flex:1;font-size:16px', text: 'Discord Rich Presence' }), el('span', { class: 'badge', text: prefs.discord ? 'On' : 'Off' })),
+    el('p', { class: 'muted', text: 'Shows “Listening to <song>” with the artist, cover and a progress bar on your Discord profile, while Discord is running on this computer.' }),
+    el('p', { class: 'small', text: 'Can see: the song, artist and cover you\'re playing (shared with Discord only while this is on).' }),
+    el('div', { class: 'row' },
+      el('button', { class: prefs.discord ? '' : 'primary', text: prefs.discord ? 'Turn off' : 'Turn on', onclick: async () => {
+        prefs.discord = !prefs.discord; savePrefs(); discordKey = ''; discordWarned = false;
+        if (prefs.discord) pushExtras(); else invoke('discord_clear').catch(() => {});
+        render();
+      } }),
+      discordDefaultId ? null : id,
+      discordDefaultId ? null : el('button', { text: 'Get an ID', title: 'Create an application named “BetterYTS Music” and copy its Application ID', onclick: () => openLink('https://discord.com/developers/applications') })),
+    discordDefaultId ? null : el('p', { class: 'small muted', text: 'This build has no built-in Discord ID: create a free application named “BetterYTS Music” on Discord\'s developer site and paste its Application ID.' }));
+}
+let discordDefaultId = '';
+invoke('discord_default_id').then((v) => { discordDefaultId = v || ''; }).catch(() => {});
+
 async function exportBackup() {
   try {
     const { text } = await core('backup.export', { appVersion: APP_VERSION });
@@ -1139,11 +1263,20 @@ const settingsPages = {
       toggleRow('Show the now-playing panel', 'The player, queue and lyrics on the right. When hidden, the video moves to the full player view.', !prefs.hideRight, (v) => { prefs.hideRight = !v; savePrefs(); applyLayout(); }),
       actionRow('Home sections', 'Choose and reorder what Home shows.', el('button', { text: 'Customize Home', onclick: customizeHome })),
       actionRow('Sidebar order', 'Reordering the sidebar.', planned()));
+    const start = el('select', { 'aria-label': 'Start page' }, [['home', 'Home'], ['explore', 'Explore'], ['library', 'Library'], ['stations', 'Stations'], ['search', 'Search'], ['queue', 'Queue']].map(([v, l]) => el('option', { value: v, text: l })));
+    start.value = prefs.startPage || 'home';
+    start.onchange = () => { prefs.startPage = start.value; savePrefs(); toast('Opens there next time'); };
+    b.append(actionRow('Start page', 'What the app opens to.', start));
+    b.append(el('h2', { text: 'Cover art' }),
+      toggleRow('Album colours', 'The accent colour follows the cover of the song that\'s playing.', prefs.albumColor, (v) => { prefs.albumColor = v; savePrefs(); lookKey = ''; applyArtLook(); }),
+      toggleRow('Ambient mode', 'The cover glows softly behind the now-playing panel.', prefs.ambient, (v) => { prefs.ambient = v; savePrefs(); lookKey = ''; applyArtLook(); }));
   },
   playback(b) {
     b.append(el('h2', { style: 'margin-top:0', text: 'Playback' }),
       toggleRow('Autoplay', 'When the queue runs low, a station keeps the music going with similar songs.', prefs.autoplay !== false, (v) => { prefs.autoplay = v; savePrefs(); if (v) topUp(); }),
       toggleRow('Endless radio', 'Adds “Start radio” to songs and powers autoplay (YouTube Music\'s own radio).', pluginOn('radio'), (v) => setPlugin('radio', v)),
+      toggleRow('Dislike skips the song', 'Off: disliking only keeps it out of stations; the song keeps playing.', prefs.dislikeSkips !== false, (v) => { prefs.dislikeSkips = v; savePrefs(); }),
+      toggleRow('Captions on by default', 'Shows captions in your language whenever a song has them (most songs don\'t).', prefs.captionsDefault, (v) => { prefs.captionsDefault = v; savePrefs(); if (v && queue.current) { ccFor = null; autoCaptions(queue.current.id); } }),
       toggleRow('Resume where I left off', 'Reopens the last song at the same point when the app starts.', prefs.resumeOnStart !== false, (v) => { prefs.resumeOnStart = v; savePrefs(); }));
     const speed = el('select', {}, ['0.5', '0.75', '1', '1.25', '1.5', '2'].map((v) => el('option', { value: v, text: `${v}×` }))); speed.value = $('speed').value; speed.onchange = () => { $('speed').value = speed.value; $('speed').dispatchEvent(new Event('change')); };
     const sleep = el('select', {}, [['0', 'Off'], ['15', '15 minutes'], ['30', '30 minutes'], ['45', '45 minutes'], ['60', '1 hour'], ['120', '2 hours'], ['end', 'End of this song']].map(([v, l]) => el('option', { value: v, text: l })));
@@ -1455,7 +1588,7 @@ listen('menu', (e) => {
   historySyncState.librarySyncEnabled = historyStatus.librarySyncEnabled;
   syncNow(true);
   if (historySyncState.enabled) syncHistoryNow(true);
-  go('home');
+  go(prefs.startPage && views[prefs.startPage] ? prefs.startPage : 'home');
   setTimeout(() => $('splash').classList.add('gone'), matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1100);
   if (!prefs.onboarded) setTimeout(() => onboarding(0), 1200);
 })();
