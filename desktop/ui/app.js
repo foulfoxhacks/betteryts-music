@@ -30,7 +30,7 @@ function el(tag, props = {}, ...kids) {
   return n;
 }
 let toastTimer;
-function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2800); }
+function toast(msg, ms = 2800) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), ms); }
 const fail = (e) => toast(e?.message || String(e));
 const art = (t) => t?.thumbnail || (t?.id ? `https://i.ytimg.com/vi/${encodeURIComponent(t.id)}/mqdefault.jpg` : 'logo.png');
 const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
@@ -97,41 +97,93 @@ let yt = null, ytReady = false, pendingLoad = null, playing = false, duration = 
 let segments = [], listened = 0, listenStart = 0, listenFor = null, sleepAt = 0, sleepEndOfSong = false;
 const failedTracks = new Set();
 let loadEpoch = 0, recordedEpoch = -1;
-window.onYouTubeIframeAPIReady = () => {
+// Error recovery (rules in player-errors.js): retries for the current song, songs in a row that
+// failed, and the player's own start-up.
+let errorAttempt = 0, failStreak = 0, playerStarts = 0, playerTimer = 0, playerFailed = false;
+const PE = window.PlayerErrors;
+
+function startPlayer() {
+  playerStarts++; playerFailed = false; ytReady = false;
+  clearTimeout(playerTimer);
+  playerTimer = setTimeout(() => playerStartFailed(), PE.INIT_TIMEOUT_MS);
+  if (window.YT?.Player) { createPlayer(); return; }
+  document.getElementById('yt-api')?.remove();
+  const s = document.createElement('script');
+  s.id = 'yt-api'; s.src = 'https://www.youtube.com/iframe_api';
+  s.onerror = () => playerStartFailed();
+  document.head.append(s);
+}
+function playerStartFailed() {
+  if (ytReady || playerFailed) return;
+  clearTimeout(playerTimer);
+  playerFailed = true;
+  if (playerStarts < PE.INIT_ATTEMPTS) { setTimeout(() => { if (!ytReady) startPlayer(); }, 3000); return; }
+  toast(PE.describe(PE.INIT_FAILED), 8000);
+}
+function createPlayer() {
+  // A player that never became ready is replaced, not reused.
+  try { yt?.destroy?.(); } catch (e) { /* already gone */ }
+  document.querySelector('.video-frame').replaceChildren(el('div', { id: 'yt' }));
   yt = new YT.Player('yt', {
     host: 'https://www.youtube-nocookie.com',
     width: '100%', height: '100%',
     playerVars: { playsinline: 1, rel: 0, iv_load_policy: 3, origin: location.origin },
     events: {
-      onReady: () => { ytReady = true; applyVolume(); if (pendingLoad) { load(...pendingLoad); pendingLoad = null; } },
+      onReady: () => {
+        clearTimeout(playerTimer);
+        ytReady = true; playerFailed = false; playerStarts = 0;
+        applyVolume();
+        if (pendingLoad) { load(...pendingLoad); pendingLoad = null; }
+      },
       onStateChange: (e) => {
         playing = e.data === 1 || e.data === 3;
         $('play').textContent = playing ? '⏸' : '▶'; $('play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
-        if (e.data === 1) { yt.setPlaybackRate(Number($('speed').value)); onStarted(); }
+        if (e.data === 1) { errorAttempt = 0; yt.setPlaybackRate(Number($('speed').value)); onStarted(); }
         if (e.data === 0) onEnded();
         pushMedia();
       },
-      onError: () => {
-        const id = queue.current?.id, epoch = loadEpoch;
-        if (!id || lan?.role === 'member') return;
-        failedTracks.add(id);
-        if (queue.tracks.every((t) => failedTracks.has(t.id))) {
-          toast("Couldn't play any songs in this queue.");
-          return;
-        }
-        toast("Couldn't play this song. Skipping.");
-        setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) next(true, false); }, 1500);
-      },
+      onError: (e) => onPlayerError(Number(e?.data)),
     },
   });
-  setInterval(tick, 500);
-};
-{ const s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api'; s.onerror = () => toast('Couldn\'t reach YouTube\'s player. Check your connection.'); document.head.append(s); }
+}
+window.onYouTubeIframeAPIReady = createPlayer;
+setInterval(tick, 500);
+startPlayer();
 
-function load(id, autoplay = true, start = 0) {
+function onPlayerError(code) {
+  const id = queue.current?.id, epoch = loadEpoch;
+  // A late error from a song we've already moved past mustn't touch the new one.
+  const showing = yt?.getVideoData?.()?.video_id;
+  if (!id || (showing && showing !== id)) return;
+  playing = false; $('play').textContent = '▶'; $('play').setAttribute('aria-label', 'Play');
+  const kind = PE.classify(code);
+  if (kind !== 'player' && lan?.role !== 'member' && (kind === 'song' || errorAttempt >= PE.MAX_RETRIES)) failedTracks.add(id);
+  const d = PE.decide({
+    code, attempt: errorAttempt, consecutive: failStreak,
+    allFailed: queue.tracks.length > 0 && queue.tracks.every((t) => failedTracks.has(t.id)),
+    member: lan?.role === 'member',
+  });
+  console.warn(`player error ${code} for ${id}: ${d.action}`);
+  toast(d.text, d.action === 'stop' ? 8000 : 3500);
+  if (d.action === 'retry') {
+    errorAttempt++;
+    const at = Math.floor(position);
+    setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) load(id, true, at, true); }, 2000);
+  } else if (d.action === 'skip') {
+    failStreak++;
+    setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) next(true, false); }, 1500);
+  } else if (d.action === 'stop' && kind !== 'player') failStreak = 0; // pressing Play or Next starts counting again
+}
+
+function load(id, autoplay = true, start = 0, retry = false) {
   loadEpoch++;
   endedFor = null;
-  if (!ytReady) { pendingLoad = [id, autoplay, start]; return; }
+  if (!retry) errorAttempt = 0;
+  if (!ytReady) {
+    pendingLoad = [id, autoplay, start, retry];
+    if (playerFailed && playerStarts >= PE.INIT_ATTEMPTS) { playerStarts = 0; startPlayer(); }
+    return;
+  }
   if (autoplay) yt.loadVideoById({ videoId: id, startSeconds: start }); else yt.cueVideoById({ videoId: id, startSeconds: start });
 }
 let lastSave = 0;
@@ -190,7 +242,7 @@ async function setQueue(q) { queue = q; saveQueue(); renderNow(); renderRight();
 async function playList(tracks, start = 0, shuffle = false) {
   tracks = tracks.filter((t) => t && t.id);
   if (!tracks.length) { toast('Nothing to play'); return; }
-  failedTracks.clear();
+  failedTracks.clear(); failStreak = 0;
   const request = ++radioRequest, stop = station || pendingRadio !== null;
   pendingRadio = request;
   waitingForRadio = null;
@@ -246,7 +298,10 @@ async function previous() {
   try { await setQueue(await core('queue.previous')); playCurrent(); } catch (e) { fail(e); }
 }
 function togglePlay() {
-  if (!ytReady) { toast('The player is still loading'); return; }
+  if (!ytReady) {
+    if (playerFailed) { playerStarts = 0; startPlayer(); toast('Starting the player again…'); } else toast('The player is still loading');
+    return;
+  }
   if (lan?.role === 'member') { lanSend({ type: playing ? 'pause' : 'play', position }); return; }
   if (!queue.current) { toast('Pick something to play first'); return; }
   if (lan?.role === 'host') { const play = !playing; lanSend({ type: play ? 'play' : 'pause', position }); setTimeout(() => (play ? yt.playVideo() : yt.pauseVideo()), 150); return; }
@@ -257,7 +312,7 @@ async function onStarted() {
   const t = queue.current; if (!t) return;
   if (lan?.role === 'member' || recordedEpoch === loadEpoch) return;
   recordedEpoch = loadEpoch;
-  failedTracks.clear();
+  failedTracks.clear(); failStreak = 0;
   if (isDisliked(t.id)) { toast('Skipped a song you disliked'); next(false); return; }
   listenFor = t; listened = 0; listenStart = Date.now();
   try { library = (await core('library.played', { track: t, hour: new Date().getHours(), day: today() })).library; renderSideRecent(); } catch (e) { /* stats are best-effort */ }

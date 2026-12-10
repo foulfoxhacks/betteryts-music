@@ -109,6 +109,9 @@ fn discord_clear(state: tauri::State<'_, Discord>) {
 fn now_playing_file(app: AppHandle, on: bool, text: String) -> Result<String, String> {
 	let path = app.path().app_data_dir().map_err(|e| e.to_string())?.join("now-playing.txt");
 	if on {
+		if let Some(dir) = path.parent() {
+			std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+		}
 		let clean: String = text.chars().filter(|c| !c.is_control()).take(300).collect();
 		std::fs::write(&path, clean).map_err(|e| e.to_string())?;
 	} else {

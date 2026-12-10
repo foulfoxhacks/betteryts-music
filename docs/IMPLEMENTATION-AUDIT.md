@@ -66,7 +66,8 @@ itself when it has nothing to show).
 - ✅ Speed, exponential volume, sleep timer (Android, desktop).
 - ✅ Resume where you left off (desktop: cued, not autoplayed; Android: session restore).
 - ✅ Return YouTube Dislike counts (Info tab).
-- ✅ Captions selector — Android, website. ⛔ desktop panel (the embed hides caption tracks behind its own menu; use the player's CC button).
+- ✅ Captions selector and "captions on by default" — all platforms (desktop: Info tab).
+- ✅ Playback error recovery — Android, desktop (see §8).
 - ⛔ Crossfade, equalizer, compressor on YouTube songs: apps can't process the embedded player's audio. EQ/compressor/skip-silence work on **device files** in the Android app.
 - 🔵 Per-app audio output device on desktop (system output is used).
 
@@ -101,7 +102,8 @@ The desktop **Integrations** page lists each one with status and "can see" permi
 | VRChat send to world | ✅ | labelled *Android app* | 🟡 |
 | Spotify import | ✅ | labelled *Android app* (syncs over) | ✅ |
 | YouTube account import (read-only) | ✅ | labelled *Android app* (syncs over) | — |
-| Discord Rich Presence | 🔵 | 🔵 | — |
+| Discord Rich Presence | — (Discord's mobile app has no third-party presence) | ✅ needs a Discord Application ID: built in when CI sets `BTM_DISCORD_CLIENT_ID`, otherwise pasted on the Integrations page | — |
+| Now-playing text file for OBS / streamers | — | ✅ | — |
 | Last.fm | 🔵 | 🔵 | — |
 
 ## 4. Desktop layer (Phase 4)
@@ -120,7 +122,8 @@ The desktop **Integrations** page lists each one with status and "can see" permi
 | Menu bar (File / Playback / View / Help) wired to the page | ✅ | `on_menu` → `menu` event |
 | Native backup save/open dialogs | ✅ | `save_backup` / `open_backup` |
 | External links (allow-listed https hosts only) | ✅ | `open_link` |
-| Audio device selection | 🔵 | Settings › Audio |
+| Audio device selection | 🔵 system output is used | Settings › Audio |
+| Album colours, ambient mode, start page, wheel volume | ✅ | Settings › Appearance / player bar |
 | Desktop widgets | 🔵 | Settings › Desktop |
 
 ## 5. Onboarding and settings
@@ -145,9 +148,55 @@ ReVanced is GPL-3.0 and Pear Desktop is MIT; BetterYTS takes **ideas**, never co
 SponsorBlock categories, Return YouTube Dislike, DeArrow, exponential volume, captions default, hide Shorts,
 share-link cleaning, skip disliked, tray/media keys/mini player, lyrics. Worth doing next:
 
-1. **Discord Rich Presence** (desktop) — Pear Desktop's most-used plugin; a small IPC client in `main.rs`.
+1. ~~Discord Rich Presence~~ — done (desktop).
 2. **Album pages** once the BetterYTS API exposes them.
 3. **Desktop local files** using the core's existing `analysis.file` (symphonia) for BPM/key.
 4. **Internet rooms from desktop** (the website's room protocol already exists).
 5. **Sidebar reordering** and **new-release notifications** for followed artists (feed diff on a timer).
 6. **Last.fm** scrobbling alongside ListenBrainz.
+
+## 8. Playback reliability
+
+Both apps classify YouTube IFrame errors the same way (desktop: `desktop/ui/player-errors.js`, tested by
+`player-errors.test.mjs` in CI; Android: `PlayerController.describe` / `isEmbedFailure`).
+
+| Error | Meaning | Response |
+|---|---|---|
+| 2, 100, 101, 150, 152 | this song can never play in an embed | mark failed, say why, skip after 1.5 s |
+| 5 and unknown codes | often temporary | desktop retries once at the same position, then skips |
+| 153, player didn't start | affects every song | stop; never skip through the queue |
+| 3 failures in a row / whole queue failed | likely network | stop skipping; Play or Next starts again |
+| any error while following a room | not ours to act on | message only; the room keeps going |
+
+- Desktop: 15 s start-up timeout, one automatic restart of the player, then Play restarts it on demand.
+  Late callbacks for a previous song are ignored (load epoch + the player's current video ID).
+- Android: 15 s start-up timeout, blocked-vs-failed states, an end-of-song watchdog, and the same "room
+  member never skips" rule.
+- Verified on desktop with a scripted fake player (Playwright): retry, skip, three-in-a-row stop,
+  stale error ignored, 153 stop, recovery after a song plays. **Not yet verified against real YouTube
+  playback in this build environment** (YouTube is unreachable from CI), and Android playback still needs
+  an emulator/device pass.
+
+## 9. Security hardening (this release)
+
+- Desktop UI server: binds only 127.0.0.1/::1, moves to the next port if one is taken (it never loads a
+  page some other program serves), checks the `Host` header, serves only bundled files, GET/HEAD only,
+  `nosniff`, same-origin resource policy. Navigation is limited to the app and YouTube's embed paths;
+  other windows are refused or opened in the browser (YouTube links only).
+- BTLink invites: only local-network addresses and a non-zero port are accepted; IPv6 invites work.
+- Android: YouTube bridge uses an origin-locked message channel where WebView supports it, and validates
+  every message; joining a room from a link asks first; tokens, keys and sync secrets are excluded from
+  cloud backup and device transfer.
+- Dependencies: `snow` 0.10 and current `serde_json`/`url`; `cargo audit` reports no vulnerabilities in
+  the core or the desktop app (only "unmaintained" notices for transitive GTK/zbus crates).
+
+## 10. Reference parity: Pear Desktop and ReVanced Extended (ideas only)
+
+| Reference feature | BetterYTS Music |
+|---|---|
+| Discord presence, now-playing for OBS, captions, album colour theme, ambient mode, precise (wheel) volume, start page, skip disliked, SponsorBlock, Return YouTube Dislike, lyrics, tray/media keys/mini player, notifications, shortcuts | ✅ desktop |
+| Start tab, skip disliked, captions default, SponsorBlock, RYD, share-link cleaning, background play, system share sheet | ✅ Android |
+| Downloader, equalizer/compressor, visualizer, quality changer, crossfade, video/audio-only toggle | ⛔ need the media stream; YouTube's embed terms don't allow extracting it |
+| Per-app output device (desktop) | 🔵 Planned; Android has a system output switcher |
+| Android Auto | 🔵 Planned (needs a media-browser service; not shipped half-done) |
+| Last.fm | 🔵 Planned |
