@@ -36,7 +36,10 @@ import java.util.concurrent.TimeUnit
  * 3. Hands it to PackageInstaller. After the first update the app is its own installer, so on
  *    Android 12+ later updates can install without a prompt; otherwise Android asks once.
  */
-class Updater(private val context: Context) {
+class Updater(context: Context) {
+    /** The application context only, so the static [current] can't keep an activity alive. */
+    private val context: Context = context.applicationContext
+
     data class Available(val versionCode: Long, val versionName: String, val notes: String, val url: String, val size: Long, val sha256: String)
 
     sealed interface State {
@@ -203,7 +206,7 @@ class Updater(private val context: Context) {
 
     /** True if Android lets this app install updates; otherwise opens the setting for it. */
     fun canInstall(): Boolean {
-        if (Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()) return true
+        if (context.packageManager.canRequestPackageInstalls()) return true
         runCatching {
             context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
@@ -251,6 +254,7 @@ class Updater(private val context: Context) {
         private const val MAX_APK_BYTES = 200L * 1024 * 1024
 
         /** The one updater, so the install result can reach the screen that started it. */
+        @android.annotation.SuppressLint("StaticFieldLeak") // holds the application context only
         @Volatile
         var current: Updater? = null
 

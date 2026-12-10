@@ -24,8 +24,12 @@ import java.net.URL
 
 /** Thumbnails: downloaded once, downscaled, kept in a memory cache sized to the device. */
 object ImageCache {
-    /** Set by the activity; needed for device-file cover art (content:// URIs). */
+    /** Needed for device-file cover art (content:// URIs). Only the application context is kept, never an activity. */
+    @android.annotation.SuppressLint("StaticFieldLeak")
     var context: android.content.Context? = null
+        set(value) {
+            field = value?.applicationContext
+        }
 
     private const val MAX_SIDE = 720
     private val cache = object : LruCache<String, ImageBitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
