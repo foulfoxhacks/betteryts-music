@@ -213,7 +213,8 @@ class PlayerController(context: Context) {
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            if (!local) return
+            if (!local || errorReported) return
+            errorReported = true
             Log.w(TAG, "native player error for $currentId", error)
             playing = false
             move(PlayState.Failed, "device file error: ${error.errorCodeName}")
@@ -326,7 +327,16 @@ class PlayerController(context: Context) {
         if (!local && playing && !seeking && duration > 1f && position >= duration - 0.5f) reportEnded(id, "watchdog")
     }
 
+    /** YouTube often reports one failure twice; only the first report for each load counts. */
+    private var errorReported = false
+
+    /** Whether the current song was asked to play (false for a song restored paused). */
+    var autoplayRequested = false
+        private set
+
     fun load(id: String, startSeconds: Float = 0f, autoplay: Boolean = true) {
+        errorReported = false
+        autoplayRequested = autoplay
         main.removeCallbacks(endWatchdog)
         watchdogArmed = false
         endedFor = null
@@ -364,6 +374,13 @@ class PlayerController(context: Context) {
     }
 
     fun play() {
+        autoplayRequested = true
+        // After a failure, Play means "try this song again": load it afresh.
+        val id = currentId
+        if (errorReported && id != null) {
+            load(id, position, autoplay = true)
+            return
+        }
         if (local) exoPlayer?.play() else js("play()")
     }
 
@@ -507,7 +524,8 @@ class PlayerController(context: Context) {
 
         @JavascriptInterface
         fun onError(code: Int) = main.post {
-            if (local) return@post
+            if (local || errorReported) return@post
+            errorReported = true
             Log.w(TAG, "player error $code for $currentId")
             playing = false
             buffering = false

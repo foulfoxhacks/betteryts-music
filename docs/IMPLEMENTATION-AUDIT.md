@@ -168,6 +168,10 @@ Both apps classify YouTube IFrame errors the same way (desktop: `desktop/ui/play
 | 3 failures in a row / whole queue failed | likely network | stop skipping; Play or Next starts again |
 | any error while following a room | not ours to act on | message only; the room keeps going |
 
+- YouTube often reports one failure twice in the same instant: both apps count only the first report per
+  load (before this, a failure could skip two songs and the three-in-a-row stop never held).
+- A song restored paused at launch never skips or starts by itself when it fails; Play retries it, Next skips.
+- Desktop: overlapping Next requests run in order, so the queue can't land on the wrong song.
 - Desktop: 15 s start-up timeout, one automatic restart of the player, then Play restarts it on demand.
   Late callbacks for a previous song are ignored (load epoch + the player's current video ID).
 - Android: 15 s start-up timeout, blocked-vs-failed states, an end-of-song watchdog, and the same "room

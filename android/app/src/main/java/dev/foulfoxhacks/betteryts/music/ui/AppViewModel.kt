@@ -72,6 +72,9 @@ sealed interface Load<out T> {
     data class Failed(val message: String) : Load<Nothing>
 }
 
+/** Songs in a row that may fail before automatic skipping stops (same rule as the desktop app). */
+private const val MAX_FAILS_IN_A_ROW = 3
+
 class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.Listener {
     /** Look and feel choices that only the app needs: accent, album colours, start tab, autoplay. */
     private val look = app.getSharedPreferences("look", android.content.Context.MODE_PRIVATE)
@@ -1545,8 +1548,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var playsRecorded by mutableIntStateOf(0)
         private set
 
+    /** Songs in a row that failed to play; reset when one starts. */
+    private var failStreak = 0
+
     override fun onStartedPlaying(id: String) {
         val t = queue.current?.takeIf { it.id == id } ?: return
+        failStreak = 0
         val now = java.time.ZonedDateTime.now()
         if (skipDisliked && library.isDisliked(t.id) && room == null) {
             message = "Skipped a song you disliked"
@@ -1677,6 +1684,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             return
         }
         if (id == null || queue.current?.id != id) return
+        // A song restored paused at launch only moves on when someone presses Play or Next.
+        if (player?.autoplayRequested == false) {
+            message = "This song can't play here (error $code). Press Next to skip it."
+            return
+        }
+        // Many failures in a row usually mean no connection: stop instead of emptying the queue.
+        failStreak++
+        if (failStreak >= MAX_FAILS_IN_A_ROW) {
+            failStreak = 0
+            message = "$MAX_FAILS_IN_A_ROW songs in a row couldn't play, so skipping stopped. Check your connection, then press Play or Next."
+            return
+        }
         viewModelScope.launch {
             delay(1500)
             if (queue.current?.id == id) next(byUser = false)

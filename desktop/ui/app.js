@@ -100,6 +100,8 @@ let loadEpoch = 0, recordedEpoch = -1;
 // Error recovery (rules in player-errors.js): retries for the current song, songs in a row that
 // failed, and the player's own start-up.
 let errorAttempt = 0, failStreak = 0, playerStarts = 0, playerTimer = 0, playerFailed = false;
+// YouTube often reports one failure twice; only the first report for each load counts.
+let erroredEpoch = -1, loadAutoplay = false;
 const PE = window.PlayerErrors;
 
 function startPlayer() {
@@ -155,6 +157,8 @@ function onPlayerError(code) {
   // A late error from a song we've already moved past mustn't touch the new one.
   const showing = yt?.getVideoData?.()?.video_id;
   if (!id || (showing && showing !== id)) return;
+  if (erroredEpoch === epoch) return;
+  erroredEpoch = epoch;
   playing = false; $('play').textContent = '▶'; $('play').setAttribute('aria-label', 'Play');
   const kind = PE.classify(code);
   if (kind !== 'player' && lan?.role !== 'member' && (kind === 'song' || errorAttempt >= PE.MAX_RETRIES)) failedTracks.add(id);
@@ -164,11 +168,14 @@ function onPlayerError(code) {
     member: lan?.role === 'member',
   });
   console.warn(`player error ${code} for ${id}: ${d.action}`);
+  // A song restored paused at launch only moves on when someone presses Play or Next.
+  if (d.action === 'skip' && !loadAutoplay) { toast(`${PE.describe(code)} Press Next to skip it.`, 5000); return; }
   toast(d.text, d.action === 'stop' ? 8000 : 3500);
   if (d.action === 'retry') {
     errorAttempt++;
     const at = Math.floor(position);
-    setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) load(id, true, at, true); }, 2000);
+    const auto = loadAutoplay; // a paused song stays paused when it's retried
+    setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) load(id, auto, at, true); }, 2000);
   } else if (d.action === 'skip') {
     failStreak++;
     setTimeout(() => { if (epoch === loadEpoch && id === queue.current?.id) next(true, false); }, 1500);
@@ -177,7 +184,7 @@ function onPlayerError(code) {
 
 function load(id, autoplay = true, start = 0, retry = false) {
   loadEpoch++;
-  endedFor = null;
+  endedFor = null; loadAutoplay = autoplay;
   if (!retry) errorAttempt = 0;
   if (!ytReady) {
     pendingLoad = [id, autoplay, start, retry];
@@ -272,7 +279,7 @@ function playCurrent(start = 0) {
   flushListen(); segments = [];
   if (lan?.role === 'host') {
     // Everyone cues the song, then starts it together.
-    load(t.id, false);
+    load(t.id, false); loadAutoplay = true; // cued for everyone, started together below
     lanSend({ type: 'custom', data: JSON.stringify({ title: t.title, artist: t.artist }) }, 0);
     lanSend({ type: 'load', id: t.id, position: 0 }, 0);
     lanSend({ type: 'play', position: 0 }, 700);
@@ -281,7 +288,13 @@ function playCurrent(start = 0) {
   } else load(t.id, true, start);
   renderNow(); renderRight(); renderSideRecent();
 }
-async function next(user = true, feedback = user) {
+let nextChain = Promise.resolve();
+function next(user = true, feedback = user) {
+  const run = nextChain.then(() => nextNow(user, feedback));
+  nextChain = run.catch(() => {});
+  return run;
+}
+async function nextNow(user, feedback) {
   if (lan?.role === 'member') return;
   if (!user && sleepEndOfSong) { sleepEndOfSong = false; toast('Sleep timer: stopped at the end of the song'); return; }
   try {
@@ -304,6 +317,8 @@ function togglePlay() {
   }
   if (lan?.role === 'member') { lanSend({ type: playing ? 'pause' : 'play', position }); return; }
   if (!queue.current) { toast('Pick something to play first'); return; }
+  // After a failure, Play means "try this song again": load it afresh.
+  if (erroredEpoch === loadEpoch && lan?.role !== 'host') { failStreak = 0; load(queue.current.id, true, Math.floor(position)); return; }
   if (lan?.role === 'host') { const play = !playing; lanSend({ type: play ? 'play' : 'pause', position }); setTimeout(() => (play ? yt.playVideo() : yt.pauseVideo()), 150); return; }
   if (yt.getPlayerState?.() === 5 || yt.getPlayerState?.() === -1) { yt.playVideo(); return; }
   playing ? yt.pauseVideo() : yt.playVideo();
