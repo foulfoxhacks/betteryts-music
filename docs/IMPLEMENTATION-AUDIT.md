@@ -192,6 +192,9 @@ Both apps classify YouTube IFrame errors the same way (desktop: `desktop/ui/play
   `ipc-permissions.test.mjs` keeps the UI, `generate_handler!`, `build.rs` and the capability in step.
   Before this fix every desktop build refused all core calls ("core_call not allowed"), which a run of the
   real app with the real core caught.
+- Listening rooms: a guest can only ask the host for play, pause or seek (never queue changes), and the
+  host can lock even those. Guests only load YouTube video IDs from the host (an ID naming a file on the
+  guest's phone, or a malformed one that used to crash Android, is ignored), and positions are clamped.
 - BTLink invites: only local-network addresses and a non-zero port are accepted; IPv6 invites work.
 - Android: YouTube bridge uses an origin-locked message channel where WebView supports it, and validates
   every message; joining a room from a link asks first; tokens, keys and sync secrets are excluded from
