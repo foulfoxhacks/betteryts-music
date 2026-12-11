@@ -75,6 +75,9 @@ sealed interface Load<out T> {
 /** Songs in a row that may fail before automatic skipping stops (same rule as the desktop app). */
 private const val MAX_FAILS_IN_A_ROW = 3
 
+/** A YouTube video ID, the only kind of song a room may load on another device. */
+private val YOUTUBE_ID = Regex("^[A-Za-z0-9_-]{11}$")
+
 class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.Listener {
     /** Look and feel choices that only the app needs: accent, album colours, start tab, autoplay. */
     private val look = app.getSharedPreferences("look", android.content.Context.MODE_PRIVATE)
@@ -1249,7 +1252,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     /** Member: do what the host said, at the moment it said (late commands catch up by seeking). */
     private fun applyLanCommand(cmd: JSONObject, inMs: Long) {
         val p = player ?: return
-        val pos = cmd.optDouble("position", 0.0).toFloat()
+        val pos = lanPosition(cmd)
         val late = (-inMs).coerceAtLeast(0) / 1000f
         val run: () -> Unit = when (cmd.optString("type")) {
             "custom" -> {
@@ -1257,7 +1260,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
                 return
             }
             "load" -> {
-                val id = cmd.optString("id")
+                // Only YouTube videos: an id naming a file on this phone (or a malformed one) is ignored.
+                val id = cmd.optString("id").takeIf { YOUTUBE_ID.matches(it) } ?: return
                 lanTrack = (lanTrack ?: Track(id, "Linked", "")).copy(id = id)
                 p.load(id, pos, autoplay = false)
                 return
@@ -1277,9 +1281,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         when (cmd.optString("type")) {
             "play" -> if (!p.playing) togglePlay()
             "pause" -> if (p.playing) togglePlay()
-            "seek" -> seek(cmd.optDouble("position", 0.0).toFloat())
+            "seek" -> seek(lanPosition(cmd).let { if (p.duration > 0f) it.coerceAtMost(p.duration) else it })
         }
     }
+
+    /** A room command's position: finite and not negative (commands come from other devices). */
+    private fun lanPosition(cmd: JSONObject): Float = cmd.optDouble("position", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0)?.toFloat() ?: 0f
 
     fun playTracks(tracks: List<Track>, start: Int, shuffle: Boolean = false, playImmediately: Boolean = true) {
         if (tracks.isEmpty()) return

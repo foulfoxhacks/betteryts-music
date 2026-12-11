@@ -776,10 +776,10 @@ async function lanPoll() {
 }
 function lanSend(command, leadMs = 150) { return core('lan.send', { command, leadMs }).catch(() => {}); }
 function applyLan(cmd, inMs) {
-  const late = Math.max(0, -inMs) / 1000, pos = cmd.position || 0;
+  const late = Math.max(0, -inMs) / 1000, pos = lanPosition(cmd.position);
   const run = {
     custom: () => { try { const m = JSON.parse(cmd.data); $('nowTitle').textContent = m.title; $('nowArtist').textContent = m.artist; $('bar-title').textContent = m.title; $('bar-artist').textContent = m.artist; } catch (e) { /* bad metadata */ } },
-    load: () => load(cmd.id, false, pos),
+    load: () => { if (isVideoId(cmd.id)) load(cmd.id, false, pos); },
     play: () => { if (ytReady) { yt.seekTo(pos + late, true); yt.playVideo(); } else if (pendingLoad) { pendingLoad[1] = true; pendingLoad[2] = pos + late; } },
     pause: () => { if (ytReady) { yt.pauseVideo(); yt.seekTo(pos, true); } else if (pendingLoad) { pendingLoad[1] = false; pendingLoad[2] = pos; } },
     seek: () => { if (ytReady) yt.seekTo(pos + (playing ? late : 0), true); },
@@ -788,10 +788,13 @@ function applyLan(cmd, inMs) {
   if (!run) return;
   if (cmd.type === 'custom' || cmd.type === 'load' || inMs <= 0) run(); else setTimeout(run, inMs);
 }
+// Room commands come from other devices: only YouTube video IDs and real positions are accepted.
+const isVideoId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
+const lanPosition = (p, max = Infinity) => (Number.isFinite(p) ? Math.min(Math.max(0, p), max) : 0);
 function hostRequest(cmd) {
   if (cmd.type === 'play' && !playing) togglePlay();
   else if (cmd.type === 'pause' && playing) togglePlay();
-  else if (cmd.type === 'seek' && ytReady) { lanSend({ type: 'seek', position: cmd.position }, 60); yt.seekTo(cmd.position, true); }
+  else if (cmd.type === 'seek' && ytReady && duration) { const to = lanPosition(cmd.position, duration); lanSend({ type: 'seek', position: to }, 60); yt.seekTo(to, true); }
 }
 function renderLinkStatus() {
   const box = $('linkStatus');
