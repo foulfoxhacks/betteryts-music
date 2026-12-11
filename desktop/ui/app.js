@@ -89,7 +89,8 @@ function showCtx(x, y, items) {
 function hideCtx() { $('ctx').hidden = true; }
 document.addEventListener('click', (e) => { if (!$('ctx').contains(e.target)) hideCtx(); });
 // Thumbnails that fail to load fall back to the logo instead of a broken-image icon.
-document.addEventListener('error', (e) => { const t = e.target; if (t.tagName === 'IMG' && !t.dataset.fallback) { t.dataset.fallback = '1'; t.src = 'logo.png'; } }, true);
+// Broken artwork falls back to the logo. Reused <img>s (the player bar) get a new src per song, so check the URL, not a one-time flag.
+document.addEventListener('error', (e) => { const t = e.target; if (t.tagName === 'IMG' && !/(^|\/)logo\.png$/.test(t.getAttribute('src') || '')) t.src = 'logo.png'; }, true);
 window.addEventListener('blur', hideCtx);
 
 // ---------- YouTube player (official IFrame API; always visible, at least 200×200) ----------
