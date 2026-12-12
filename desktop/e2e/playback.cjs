@@ -4,7 +4,7 @@
 //   node desktop/e2e/playback.cjs        (BTM_HARNESS_URL overrides http://127.0.0.1:8766)
 const { chromium } = require('playwright');
 const fakeYT = `
-window.__loads = []; window.__seeks = [];
+window.__loads = []; window.__seeks = []; window.__stops = 0;
 window.YT = { Player: function (id, o) {
   const self = this; let vid = null, state = -1, t = 0;
   const set = (s) => { state = s; o.events.onStateChange({ data: s }); };
@@ -16,7 +16,8 @@ window.YT = { Player: function (id, o) {
   this.getVideoData = () => ({ video_id: vid, title: vid });
   this.playVideo = () => set(1); this.pauseVideo = () => set(2);
   this.seekTo = (s) => { t = s; __seeks.push(s); };
-  ['stopVideo','setVolume','setPlaybackRate','destroy','mute','unMute','loadModule','unloadModule','setOption'].forEach((m) => this[m] = () => {});
+  this.stopVideo = () => { __stops++; set(-1); };
+  ['setVolume','setPlaybackRate','destroy','mute','unMute','loadModule','unloadModule','setOption'].forEach((m) => this[m] = () => {});
   this.getCurrentTime = () => t; this.getDuration = () => 200; this.getPlayerState = () => state;
   this.getVolume = () => 100; this.isMuted = () => false; this.getOptions = () => []; this.getOption = () => null;
   setTimeout(() => o.events.onReady(), 50);
@@ -109,10 +110,17 @@ const T = (n) => ({ id: ('trk' + n).padEnd(11, 'x'), title: 'Song ' + n, artist:
   check('remove playing song plays next', (await cur()) === T(11).id && (await p.evaluate(() => __loads.at(-1))) === T(11).id && (await p.evaluate(() => playing)), await p.evaluate(() => __loads.slice(-2).join(',')));
   await p.evaluate(() => jump(1)); await W(1200);
   check('jump in queue', (await cur()) === T(12).id);
+  let st = await p.evaluate(() => __stops);
   await p.evaluate(() => removeFromQueue(queue.position)); await W(1200);
-  check('remove last playing song stops (cued, paused)', (await cur()) === T(11).id && (await p.evaluate(() => __loads.at(-1))) === 'cue:' + T(11).id && !(await p.evaluate(() => playing)), await p.evaluate(() => __loads.slice(-2).join(',')));
+  check('remove last playing song stops (cued, paused)', (await cur()) === T(11).id && (await p.evaluate(() => __loads.at(-1))) === 'cue:' + T(11).id && !(await p.evaluate(() => playing)) && (await p.evaluate(() => __stops)) > st, await p.evaluate(() => __loads.slice(-2).join(',')));
+  st = await p.evaluate(() => __stops);
   await p.evaluate(() => removeFromQueue(0)); await W(1000);
-  check('remove only song empties queue', !(await cur()) && !(await p.evaluate(() => playing)));
+  check('remove only song stops the player', !(await cur()) && !(await p.evaluate(() => playing)) && (await p.evaluate(() => __stops)) > st);
+  // the same song twice: removing the playing (last) copy still stops
+  await p.evaluate((t) => playList(t, 1), [T(16), T(16)]); await W(1200);
+  st = await p.evaluate(() => __stops);
+  await p.evaluate(() => removeFromQueue(queue.position)); await W(1200);
+  check('remove last duplicate stops', (await p.evaluate(() => queue.position)) === 0 && !(await p.evaluate(() => playing)) && (await p.evaluate(() => __stops)) > st);
   // remove a different song leaves playback alone
   await p.evaluate((t) => playList(t), [T(13), T(14), T(15)]); await W(1200);
   const nl = await p.evaluate(() => __loads.length);
