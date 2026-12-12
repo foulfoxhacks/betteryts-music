@@ -396,6 +396,17 @@ async function replaceStation(method, args, seed) {
 const startStation = (kind, id, title, image, seed, tracks) => replaceStation('station.start', { kind, id, title, art: image, tracks }, seed);
 const resumeStation = (id) => replaceStation('station.resume', { id });
 const queueOp = (method, args, msg) => core(method, args).then((q) => { setQueue(q); if (msg) toast(msg); }).catch(fail);
+// Removing the song that's playing moves on to the next one (same play/pause state); removing the last one stops.
+async function removeFromQueue(i) {
+  const id = queue.current?.id, wasCurrent = i === queue.position, wasLast = i === queue.tracks.length - 1;
+  await queueOp('queue.remove', { position: i });
+  if (!wasCurrent || queue.current?.id === id) return;
+  if (!queue.current) { if (ytReady) yt.stopVideo(); playing = false; renderNow(); return; }
+  if (playing && !wasLast) { playCurrent(); return; }
+  flushListen(); segments = [];
+  if (ytReady) yt.stopVideo();
+  playing = false; load(queue.current.id, false); renderNow(); renderRight();
+}
 
 // ---------- library actions ----------
 async function libOp(method, args, msg) {
@@ -630,7 +641,7 @@ function renderRight() {
     const upNext = queue.tracks.map((x, i) => [x, i]).filter(([, i]) => i >= queue.position).slice(0, 40);
     if (!upNext.length) { body.append(empty('Your queue is empty', 'Play something, or start a station.')); return; }
     body.append(el('p', { class: 'muted small', text: station ? `Station · ${station.seed.title} keeps going` : `${queue.tracks.length - queue.position - 1} up next` }),
-      el('ol', {}, upNext.map(([x, i]) => { const li = el('li', { class: i === queue.position ? 'cur' : '', onclick: () => jump(i) }, el('img', { src: art(x), alt: '' }), el('span', { text: `${x.title} · ${x.artist}` })); li.addEventListener('contextmenu', (e) => { e.preventDefault(); showCtx(e.clientX, e.clientY, trackMenu(x, [{ label: 'Remove from queue', fn: () => queueOp('queue.remove', { position: i }) }])); }); return li; })),
+      el('ol', {}, upNext.map(([x, i]) => { const li = el('li', { class: i === queue.position ? 'cur' : '', onclick: () => jump(i) }, el('img', { src: art(x), alt: '' }), el('span', { text: `${x.title} · ${x.artist}` })); li.addEventListener('contextmenu', (e) => { e.preventDefault(); showCtx(e.clientX, e.clientY, trackMenu(x, [{ label: 'Remove from queue', fn: () => removeFromQueue(i) }])); }); return li; })),
       el('div', { class: 'row' }, el('button', { class: 'pill', text: 'Open queue', onclick: () => go('queue') })));
   } else if (rtab === 'lyrics') {
     if (!t) body.append(empty('No song playing', ''));
@@ -1162,7 +1173,7 @@ const views = {
       extra: (t, i) => [
         { label: 'Move up', disabled: i === 0, fn: () => queueOp('queue.move', { from: i, to: i - 1 }) },
         { label: 'Move down', disabled: i === queue.tracks.length - 1, fn: () => queueOp('queue.move', { from: i, to: i + 1 }) },
-        { label: 'Remove from queue', fn: () => queueOp('queue.remove', { position: i }) },
+        { label: 'Remove from queue', fn: () => removeFromQueue(i) },
       ],
     })));
   },
