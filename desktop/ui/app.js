@@ -141,7 +141,7 @@ function createPlayer() {
       onStateChange: (e) => {
         playing = e.data === 1 || e.data === 3;
         $('play').textContent = playing ? '⏸' : '▶'; $('play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
-        if (e.data === 1) { errorAttempt = 0; yt.setPlaybackRate(Number($('speed').value)); onStarted(); }
+        if (e.data === 1) { errorAttempt = 0; endedFor = null; yt.setPlaybackRate(Number($('speed').value)); onStarted(); }
         if (e.data === 0) onEnded();
         pushMedia();
       },
@@ -340,6 +340,7 @@ async function onStarted() {
   if (prefs.captionsDefault) setTimeout(() => autoCaptions(t.id), 1500);
   scheduleSync();
 }
+// endedFor drops duplicate 'ended' events; it clears on load and whenever playback starts again (Play after the end replays without a load).
 function onEnded() { if (lan?.role === 'member') return; const id = queue.current?.id; if (!id || endedFor === id) return; endedFor = id; next(false); }
 
 // Autoplay: with 3 or fewer songs left, the station (or a new one from this song) adds more.
