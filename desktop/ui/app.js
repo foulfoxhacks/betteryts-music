@@ -397,15 +397,27 @@ const startStation = (kind, id, title, image, seed, tracks) => replaceStation('s
 const resumeStation = (id) => replaceStation('station.resume', { id });
 const queueOp = (method, args, msg) => core(method, args).then((q) => { setQueue(q); if (msg) toast(msg); }).catch(fail);
 // Removing the song that's playing moves on to the next one (same play/pause state); removing the last one stops.
+// Decided by position, not video ID: the queue can hold the same song twice.
 async function removeFromQueue(i) {
-  const id = queue.current?.id, wasCurrent = i === queue.position, wasLast = i === queue.tracks.length - 1;
-  await queueOp('queue.remove', { position: i });
-  if (!wasCurrent || queue.current?.id === id) return;
-  if (!queue.current) { if (ytReady) yt.stopVideo(); playing = false; renderNow(); return; }
-  if (playing && !wasLast) { playCurrent(); return; }
+  const wasCurrent = i === queue.position, wasLast = i === queue.tracks.length - 1;
+  let q;
+  try { q = await core('queue.remove', { position: i }); } catch (e) { fail(e); return; }
+  await setQueue(q);
+  if (!wasCurrent || lan?.role === 'member') return;
+  if (playing && queue.current && !wasLast) { playCurrent(); return; }
   flushListen(); segments = [];
+  playing = false;
+  if (!queue.current) {
+    loadEpoch++; pendingLoad = null; // nothing left: no queued start, and late callbacks are stale
+    if (ytReady) yt.stopVideo();
+    if (lan?.role === 'host') lanSend({ type: 'stop', position: 0 }, 0);
+    renderNow(); renderRight(); return;
+  }
+  const t = queue.current;
   if (ytReady) yt.stopVideo();
-  playing = false; load(queue.current.id, false); renderNow(); renderRight();
+  load(t.id, false);
+  if (lan?.role === 'host') { lanSend({ type: 'custom', data: JSON.stringify({ title: t.title, artist: t.artist }) }, 0); lanSend({ type: 'load', id: t.id, position: 0 }, 0); }
+  renderNow(); renderRight();
 }
 
 // ---------- library actions ----------
