@@ -176,6 +176,13 @@ Both apps classify YouTube IFrame errors the same way (desktop: `desktop/ui/play
   Late callbacks for a previous song are ignored (load epoch + the player's current video ID).
 - Android: 15 s start-up timeout, blocked-vs-failed states, an end-of-song watchdog, and the same "room
   member never skips" rule.
+- Desktop: Play after the last song ended replays it, and its next end still advances the queue (the
+  duplicate-"ended" guard clears when playback starts). Removing the playing song moves on to the next one;
+  removing the last one stops.
+- CI runs `desktop/e2e/playback.cjs` on every build (and gates the release): the real UI and the real core
+  (`core/examples/ui_harness.rs`) with a fake YouTube player. It covers auto-advance, history, previous,
+  repeat off/one/all, end of queue, dislike skip, double-error skip, pause/resume, restore after restart,
+  queue removal, jump, sleep at end of song, Space / Shift+Right and shuffle.
 - Verified on desktop with a scripted fake player (Playwright): retry, skip, three-in-a-row stop,
   stale error ignored, 153 stop, recovery after a song plays. **Not yet verified against real YouTube
   playback in this build environment** (YouTube is unreachable from CI), and Android playback still needs

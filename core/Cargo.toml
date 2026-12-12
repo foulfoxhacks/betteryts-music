@@ -24,6 +24,10 @@ base64 = "0.22"
 getrandom = "0.2"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "aac", "isomp4", "ogg", "vorbis", "wav", "pcm"] }
 
+[dev-dependencies]
+# Only for examples/ui_harness.rs (desktop UI end-to-end tests).
+tiny_http = "0.12"
+
 [profile.release]
 opt-level = "s"
 lto = true

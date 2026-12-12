@@ -32,6 +32,35 @@ jobs:
           for f in desktop/ui/*.js; do node --check "$f"; done
           node --test desktop/ui/player-errors.test.mjs desktop/ui/ipc-permissions.test.mjs
 
+  desktop-e2e:
+    name: Desktop playback (end-to-end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Build the core test harness
+        working-directory: core
+        run: cargo build --locked --example ui_harness
+      - name: Install Playwright (Chromium)
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: Real UI + real core, fake YouTube player
+        env:
+          BTM_E2E_SLOW: "2"
+        run: |
+          data="$(mktemp -d)"
+          core/target/debug/examples/ui_harness desktop/ui "$data" > harness.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8766/index.html > /dev/null && break; sleep 1; done
+          node desktop/e2e/playback.cjs
+
   android:
     name: Android (sideload + Play)
     needs: core-tests
@@ -211,7 +240,7 @@ jobs:
   publish:
     name: Publish as the latest release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [android, linux, windows]
+    needs: [android, linux, windows, desktop-e2e]
     runs-on: ubuntu-latest
     permissions:
       contents: write
