@@ -83,6 +83,7 @@ pub fn from_reply(song: &SpotifyTrack, v: &Value) -> Matched {
 				duration_seconds: secs,
 				live: false,
 				plays: None,
+				raw_title: None,
 			}
 		}),
 		_ => None,

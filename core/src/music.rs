@@ -41,6 +41,13 @@ fn closing(rest: &str, open: char, close: char) -> Option<usize> {
 
 /// Drops "(Official Video)", "[Lyrics]", "【MV】" and similar, keeping "(Remix)", "(feat. X)", etc.
 pub fn clean_title(title: &str) -> String {
+	strip_noise(title, 0).trim_matches(|c: char| c == '-' || c == '|' || c.is_whitespace()).to_string()
+}
+
+/// Brackets nested deeper than any real title's are kept as they are, so a bogus one can't exhaust the stack.
+const MAX_NESTING: u8 = 4;
+
+fn strip_noise(title: &str, depth: u8) -> String {
 	let mut out = String::with_capacity(title.len());
 	let mut chars = title.char_indices().peekable();
 	while let Some((i, c)) = chars.next() {
@@ -56,7 +63,8 @@ pub fn clean_title(title: &str) -> String {
 		match closing(&title[i + c.len_utf8()..], c, close) {
 			Some(rel) => {
 				// Inside out: "(Live (2024) [Official Video])" is worth keeping as "(Live (2024))".
-				let inner = clean_title(&title[i + c.len_utf8()..i + c.len_utf8() + rel]);
+				let inner = &title[i + c.len_utf8()..i + c.len_utf8() + rel];
+				let inner = if depth < MAX_NESTING { strip_noise(inner, depth + 1) } else { inner.to_string() };
 				let end = i + c.len_utf8() + rel + close.len_utf8();
 				if !inner.is_empty() && !is_noise(&inner) {
 					out.push(c);
@@ -70,8 +78,7 @@ pub fn clean_title(title: &str) -> String {
 			None => out.push(c),
 		}
 	}
-	let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
-	collapsed.trim_matches(|c: char| c == '-' || c == '|' || c.is_whitespace()).to_string()
+	out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn squash(s: &str) -> String {
@@ -125,6 +132,9 @@ mod tests {
 		assert_eq!(clean_title("Snooze (Lyrics (Clean))"), "Snooze");
 		assert_eq!(clean_title("Song (Remix (2024)) [HD]"), "Song (Remix (2024))");
 		assert_eq!(clean_title("Song (Live (2024) [Official Video])"), "Song (Live (2024))");
+		assert_eq!(clean_title("Song (-2 Semitones) [-1]"), "Song (-2 Semitones) [-1]");
+		let deep = format!("Song {}{}", "(".repeat(20_000), ")".repeat(20_000));
+		assert!(clean_title(&deep).starts_with("Song"), "absurd nesting doesn't overflow the stack");
 	}
 
 	#[test]

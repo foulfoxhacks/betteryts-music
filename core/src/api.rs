@@ -330,6 +330,7 @@ impl Api {
 			duration_seconds: secs.map(|s| s as u32).filter(|s| *s > 0),
 			live: v.get("isLive").and_then(Value::as_bool).unwrap_or(false),
 			plays: v.get("viewCount").and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).map(model::plays_label),
+			raw_title: None,
 		})
 	}
 
@@ -389,7 +390,8 @@ impl Api {
 
 fn artist_page(v: &Value, reference: &str, name: Option<&str>) -> ArtistPage {
 	let id = model::s(v, "id").unwrap_or_else(|| reference.to_string());
-	let name = crate::music::clean_artist(&model::s(v, "title").unwrap_or_else(|| name.unwrap_or(reference).to_string()));
+	// A name from the caller is already clean; cleaning it again could cut more off.
+	let name = model::s(v, "title").map(|t| crate::music::clean_artist(&t)).unwrap_or_else(|| name.unwrap_or(reference).to_string());
 	let tracks = results(v).iter().filter_map(|x| model::track_from(x, Some((&name, &id)))).collect();
 	let subtitle = [model::s(v, "subscribers"), model::s(v, "videoCount")].into_iter().flatten().collect::<Vec<_>>().join(" · ");
 	ArtistPage {
@@ -551,6 +553,7 @@ mod tests {
 		let v = serde_json::json!({ "id": "UC1", "title": null, "results": [{ "type": "video", "id": "aaaaaaaaaaa", "title": "Song" }] });
 		let p = artist_page(&v, "UC1", Some("Daft Punk"));
 		assert_eq!((p.artist.name.as_str(), p.tracks[0].artist.as_str()), ("Daft Punk", "Daft Punk"));
+		assert_eq!(artist_page(&v, "UC1", Some("ExampleVEVO")).artist.name, "ExampleVEVO", "not cleaned twice");
 	}
 
 	#[test]

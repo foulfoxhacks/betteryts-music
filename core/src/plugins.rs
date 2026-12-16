@@ -398,7 +398,7 @@ impl Settings {
 		if self.hides_channel(&[Some(t.artist.as_str()), t.artist_id.as_deref()]) {
 			return true;
 		}
-		let text = format!("{} {}", t.title, t.artist).to_lowercase();
+		let text = format!("{} {} {}", t.title, t.artist, t.raw_title.as_deref().unwrap_or("")).to_lowercase();
 		self.hidden_words.iter().any(|w| text.contains(w.as_str()))
 	}
 
@@ -789,6 +789,9 @@ mod tests {
 		assert!(s.hides_track(&t("Song", "Lofi Girl", None)), "a handle matches the display name");
 		assert!(s.hides_track(&t("My REACTION to it", "Someone", None)));
 		assert!(!s.hides_track(&t("Song", "Someone", Some("UCabc"))));
+		let cleaned = crate::model::track_from(&json!({ "type": "video", "id": "aaaaaaaaaaa", "title": "Song (Lyrics (Clean) reaction)" }), None).unwrap();
+		assert_eq!(cleaned.title, "Song");
+		assert!(s.hides_track(&cleaned), "words that title cleanup drops still count");
 		assert!(s.toggle_hidden_artist("Someone", Some("UCabc")));
 		assert!(s.hides_track(&t("Other", "Renamed", Some("UCabc"))), "the channel ID catches renames");
 		assert!(!s.toggle_hidden_artist("Someone", Some("UCabc")));
@@ -970,7 +973,7 @@ mod tests {
 
 	#[test]
 	fn protv_text() {
-		let t = Track { id: "FGBhQbmPwH8".into(), title: "One More\nTime".into(), artist: "#Daft Punk".into(), artist_id: None, thumbnail: None, duration: Some("5:21".into()), duration_seconds: None, live: false, plays: None };
+		let t = Track { id: "FGBhQbmPwH8".into(), title: "One More\nTime".into(), artist: "#Daft Punk".into(), artist_id: None, thumbnail: None, duration: Some("5:21".into()), duration_seconds: None, live: false, plays: None, raw_title: None };
 		let txt = protv_playlist("@queue", &[t]);
 		assert_eq!(txt, "\u{200b}@queue\n\n@https://www.youtube.com/watch?v=FGBhQbmPwH8\n~One More Time\n\u{200b}#Daft Punk · 5:21\n");
 	}
@@ -997,7 +1000,7 @@ mod tests {
 	#[test]
 	#[ignore]
 	fn live_lyrics() {
-		let t = Track { id: "FGBhQbmPwH8".into(), title: "One More Time".into(), artist: "Daft Punk".into(), artist_id: None, thumbnail: None, duration: None, duration_seconds: Some(320), live: false, plays: None };
+		let t = Track { id: "FGBhQbmPwH8".into(), title: "One More Time".into(), artist: "Daft Punk".into(), artist_id: None, thumbnail: None, duration: None, duration_seconds: Some(320), live: false, plays: None, raw_title: None };
 		let l = lyrics(&t).unwrap().expect("lyrics found");
 		assert!(l.synced.len() > 10);
 	}
