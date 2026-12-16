@@ -55,10 +55,13 @@ pub fn clean_title(title: &str) -> String {
 		};
 		match closing(&title[i + c.len_utf8()..], c, close) {
 			Some(rel) => {
-				let inner = &title[i + c.len_utf8()..i + c.len_utf8() + rel];
+				// Inside out: "(Live (2024) [Official Video])" is worth keeping as "(Live (2024))".
+				let inner = clean_title(&title[i + c.len_utf8()..i + c.len_utf8() + rel]);
 				let end = i + c.len_utf8() + rel + close.len_utf8();
-				if !is_noise(inner) {
-					out.push_str(&title[i..end]);
+				if !inner.is_empty() && !is_noise(&inner) {
+					out.push(c);
+					out.push_str(&inner);
+					out.push(close);
 				}
 				while chars.peek().is_some_and(|(j, _)| *j < end) {
 					chars.next();
@@ -121,6 +124,7 @@ mod tests {
 		assert_eq!(clean_title("Unclosed (paren"), "Unclosed (paren");
 		assert_eq!(clean_title("Snooze (Lyrics (Clean))"), "Snooze");
 		assert_eq!(clean_title("Song (Remix (2024)) [HD]"), "Song (Remix (2024))");
+		assert_eq!(clean_title("Song (Live (2024) [Official Video])"), "Song (Live (2024))");
 	}
 
 	#[test]

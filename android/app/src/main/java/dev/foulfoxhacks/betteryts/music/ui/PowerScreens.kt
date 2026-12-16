@@ -404,7 +404,7 @@ private fun InsightsBody(vm: AppViewModel, i: Insights) {
         if (i.year.minutes > 0 || i.year.plays > 0) {
             Column(Modifier.fillMaxWidth().card().padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("${i.year.year} so far", color = Brand.Gold, fontWeight = FontWeight.Black, fontSize = 18.sp)
-                Text("${i.year.minutes} minutes · ${i.year.plays} plays · ${i.year.daysActive} days with music", color = Brand.Paper, fontSize = 14.sp)
+                Text("${counted(i.year.minutes, "minute")} · ${counted(i.year.plays, "play")} · ${counted(i.year.daysActive, "day")} with music", color = Brand.Paper, fontSize = 14.sp)
                 i.year.busiestMonth?.let { m -> Text("Busiest month: ${java.time.Month.of(m).getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.getDefault())}", color = Brand.Muted, fontSize = 13.sp) }
             }
         }
@@ -420,7 +420,7 @@ private fun InsightsBody(vm: AppViewModel, i: Insights) {
         }
         if (i.topArtists.isNotEmpty()) {
             Text("Top artists", color = Brand.Paper, fontWeight = FontWeight.Bold)
-            i.topArtists.forEachIndexed { n, (name, plays) -> Text("${n + 1}. $name · $plays plays", color = Brand.Paper, fontSize = 14.sp) }
+            i.topArtists.forEachIndexed { n, (name, plays) -> Text("${n + 1}. $name · ${counted(plays, "play")}", color = Brand.Paper, fontSize = 14.sp) }
         }
     }
     if (i.topTracks.isNotEmpty()) {

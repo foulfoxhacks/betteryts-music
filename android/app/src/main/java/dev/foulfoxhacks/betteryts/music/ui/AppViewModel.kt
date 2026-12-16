@@ -247,7 +247,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         artistPages[id] = cur.copy(loadingMore = true)
         io {
             try {
-                val more = Core.artist(id, next)
+                val more = Core.artist(id, next, cur.value.artist.name)
                 artistPages[id] = Load.Ready(cur.value.copy(tracks = (cur.value.tracks + more.tracks).distinctBy { it.id }, next = more.next))
             } catch (e: CoreException) {
                 artistPages[id] = cur
@@ -2586,8 +2586,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             library = lib
             message = buildList {
                 if (s.playlistsAdded + s.playlistsUpdated > 0) add("${s.playlistsAdded + s.playlistsUpdated} playlists")
-                if (s.favoritesAdded > 0) add("${s.favoritesAdded} liked songs")
-                if (s.artistsAdded > 0) add("${s.artistsAdded} artists")
+                if (s.favoritesAdded > 0) add(counted(s.favoritesAdded, "liked song"))
+                if (s.artistsAdded > 0) add(counted(s.artistsAdded, "artist"))
             }.let { if (it.isEmpty()) "Already up to date" else "Imported " + it.joinToString(", ") } +
                 if (s.playlistsSkipped > 0) " (${s.playlistsSkipped} playlists skipped: playlist limit reached)" else ""
             if (s.artistsAdded > 0) refreshFeed()

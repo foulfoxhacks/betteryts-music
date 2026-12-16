@@ -348,23 +348,14 @@ impl Api {
 		})
 	}
 
-	pub fn artist(&self, reference: &str, page: Option<&str>) -> Result<ArtistPage, CoreError> {
+	/// `name`: the artist's name when the caller has it; only the first page of results says it.
+	pub fn artist(&self, reference: &str, page: Option<&str>, name: Option<&str>) -> Result<ArtistPage, CoreError> {
 		let mut q = vec![("tab", "videos")];
 		if let Some(p) = page {
 			q.push(("page", p));
 		}
 		let v = self.get(&format!("/api/channel/{}", enc(reference)), &q)?;
-		let id = model::s(&v, "id").unwrap_or_else(|| reference.to_string());
-		let name = crate::music::clean_artist(&model::s(&v, "title").unwrap_or_else(|| reference.to_string()));
-		let tracks = results(&v).iter().filter_map(|x| model::track_from(x, Some((&name, &id)))).collect();
-		let subtitle = [model::s(&v, "subscribers"), model::s(&v, "videoCount")].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-		Ok(ArtistPage {
-			artist: Artist { id, name, handle: model::s(&v, "handle"), thumbnail: model::s(&v, "avatar"), subtitle: Some(subtitle).filter(|s| !s.is_empty()) },
-			banner: model::s(&v, "banner"),
-			description: model::s(&v, "description"),
-			tracks,
-			next: model::s(&v, "next"),
-		})
+		Ok(artist_page(&v, reference, name))
 	}
 
 	/// Latest uploads from followed artists, newest first. Fetches 4 channels at a time; channels
@@ -393,6 +384,20 @@ impl Api {
 		let mut seen = std::collections::HashSet::new();
 		let tracks = dated.into_iter().map(|(_, _, t)| t).filter(|t| seen.insert(t.id.clone())).take(limit).collect();
 		(tracks, failed)
+	}
+}
+
+fn artist_page(v: &Value, reference: &str, name: Option<&str>) -> ArtistPage {
+	let id = model::s(v, "id").unwrap_or_else(|| reference.to_string());
+	let name = crate::music::clean_artist(&model::s(v, "title").unwrap_or_else(|| name.unwrap_or(reference).to_string()));
+	let tracks = results(v).iter().filter_map(|x| model::track_from(x, Some((&name, &id)))).collect();
+	let subtitle = [model::s(v, "subscribers"), model::s(v, "videoCount")].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+	ArtistPage {
+		artist: Artist { id, name, handle: model::s(v, "handle"), thumbnail: model::s(v, "avatar"), subtitle: Some(subtitle).filter(|s| !s.is_empty()) },
+		banner: model::s(v, "banner"),
+		description: model::s(v, "description"),
+		tracks,
+		next: model::s(v, "next"),
 	}
 }
 
@@ -541,6 +546,14 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn later_artist_pages_keep_the_artists_name() {
+		// From page 2 on, the API leaves the channel's title out.
+		let v = serde_json::json!({ "id": "UC1", "title": null, "results": [{ "type": "video", "id": "aaaaaaaaaaa", "title": "Song" }] });
+		let p = artist_page(&v, "UC1", Some("Daft Punk"));
+		assert_eq!((p.artist.name.as_str(), p.tracks[0].artist.as_str()), ("Daft Punk", "Daft Punk"));
+	}
+
+	#[test]
 	fn cache_ttl_follows_the_workers_cache_control() {
 		assert_eq!(cache_ttl(Some("public, max-age=600, s-maxage=600")), Some(Duration::from_secs(600)));
 		assert_eq!(cache_ttl(Some("public, max-age=86400")), Some(Duration::from_secs(CACHE_MAX_TTL_SECS)), "capped at an hour");
@@ -647,7 +660,7 @@ mod tests {
 		let page = api.search("lofi hip hop", Filter::Songs, None).unwrap();
 		assert!(page.items.iter().any(|i| matches!(i, Item::Track(_))), "songs search returns tracks");
 		assert!(!api.suggest("lofi").unwrap().is_empty());
-		let a = api.artist("@LofiGirl", None).unwrap();
+		let a = api.artist("@LofiGirl", None, None).unwrap();
 		assert_eq!(a.artist.name, "Lofi Girl");
 		assert!(!a.tracks.is_empty());
 		assert!(a.tracks.iter().all(|t| t.artist_id.as_deref() == Some(a.artist.id.as_str())), "channel tracks link back to the channel");

@@ -555,7 +555,7 @@ impl Source for Live<'_> {
 		crate::radio::playlist_radio(playlist_id, &self.api.region)
 	}
 	fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>, String> {
-		Ok(self.api.artist(artist_id, None)?.tracks)
+		Ok(self.api.artist(artist_id, None, None)?.tracks)
 	}
 	fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String> {
 		Ok(self.api.playlist(playlist_id, None)?.tracks)

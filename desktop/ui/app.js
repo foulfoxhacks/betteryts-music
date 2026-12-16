@@ -1089,7 +1089,7 @@ const views = {
     const list = el('div', { class: 'panel' }, trackTable(tracks));
     m.append(el('h2', { text: 'Songs' }), list);
     let next = page.next;
-    const moreBtn = el('button', { text: 'Load more', onclick: async () => { try { const p = await core('artist', { id, page: next }); tracks.push(...p.tracks); next = p.next; list.replaceChildren(trackTable(tracks)); moreBtn.hidden = !next; } catch (e) { fail(e); } } });
+    const moreBtn = el('button', { text: 'Load more', onclick: async () => { try { const p = await core('artist', { id, page: next, name: page.artist.name }); tracks.push(...p.tracks); next = p.next; list.replaceChildren(trackTable(tracks)); moreBtn.hidden = !next; } catch (e) { fail(e); } } });
     moreBtn.hidden = !next;
     m.append(el('div', { class: 'row', style: 'justify-content:center;margin-top:12px' }, moreBtn));
   },

@@ -301,7 +301,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"stations.list" => with_state(|s| stations_view(s)),
 
 		"playlist" => to_value(api().playlist(&arg::<String>(a, "id")?, opt_str(a, "page"))?),
-		"artist" => to_value(api().artist(&arg::<String>(a, "id")?, opt_str(a, "page"))?),
+		"artist" => to_value(api().artist(&arg::<String>(a, "id")?, opt_str(a, "page"), opt_str(a, "name"))?),
 		"feed" => {
 			let followed = with_state(|s| Ok(s.store.lib.followed.clone()))?;
 			let (mut tracks, failed) = api().feed(&followed, 60);

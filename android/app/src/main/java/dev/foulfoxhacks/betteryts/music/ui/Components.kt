@@ -111,7 +111,9 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
-internal fun songs(n: Int) = if (n == 1) "1 song" else "$n songs"
+internal fun counted(n: Number, one: String) = if (n.toLong() == 1L) "1 $one" else "$n ${one}s"
+
+internal fun songs(n: Int) = counted(n, "song")
 
 /** A flat, rounded surface for grouped content (replaces the old framed panels). */
 fun Modifier.card(): Modifier = this.clip(RoundedCornerShape(16.dp)).background(Brand.Surface)
