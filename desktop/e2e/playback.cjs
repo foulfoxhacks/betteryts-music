@@ -142,6 +142,24 @@ const T = (n) => ({ id: ('trk' + n).padEnd(11, 'x'), title: 'Song ' + n, artist:
   check('shuffle keeps current + all songs', sq.sh && sq.cur === T(20).id && sq.ids.length === 6 && sq.ids[0] === T(20).id, JSON.stringify(sq));
   const seen = new Set([await cur()]); for (let i = 0; i < 5; i++) { await p.evaluate(() => __end()); await W(900); seen.add(await cur()); }
   check('shuffle plays every song once', seen.size === 6, seen.size + '');
+  // layouts: every mix of window size, collapsed sidebar, hidden panel and mini player
+  const box = (s) => p.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return { l: r.left, r: r.right, w: r.width, h: r.height, b: r.bottom }; }, s);
+  const layout = (o) => p.evaluate((x) => { Object.assign(prefs, x); applyLayout(); }, o);
+  for (const [width, side] of [[1360, 232], [820, 64]]) {
+    await p.setViewportSize({ width, height: 600 });
+    await layout({ collapsed: false, hideRight: true });
+    check(`${width}px, panel hidden: sidebar and page widths`, (await box('#side')).w === side && (await box('#main')).w === width - side, JSON.stringify([await box('#side'), await box('#main')]));
+    await layout({ hideRight: false });
+    const ends = await p.evaluate(() => [document.querySelector('.bar-mid').getBoundingClientRect().right, document.querySelector('#speed').getBoundingClientRect().left, document.querySelector('#mini').getBoundingClientRect().right]);
+    check(`${width}px: player bar controls don't overlap`, ends[0] <= ends[1] && ends[2] <= width, ends.join(','));
+  }
+  await layout({ collapsed: true, hideRight: true });
+  await p.setViewportSize({ width: 340, height: 330 }); await p.evaluate(() => document.body.classList.add('mini'));
+  const mini = await box('.video-frame');
+  check('mini player shows the video, sidebar collapsed and panel hidden', mini.w >= 200 && mini.h >= 200 && mini.r <= 340 && mini.b <= 330 - 84, JSON.stringify(mini));
+  await p.evaluate(() => document.body.classList.remove('mini')); await p.setViewportSize({ width: 1360, height: 860 });
+  await p.evaluate(() => { go('library'); go('queue'); toggleFull(); back(); });
+  check('Back closes the full player and the hidden panel stays hidden', await p.evaluate(() => route.view === 'library' && !document.body.classList.contains('full') && document.body.classList.contains('noright')));
   const errs = await p.evaluate(() => __errs);
   log.push('--- core errors: ' + JSON.stringify(errs));
   log.push('--- toasts: ' + JSON.stringify(await p.evaluate(() => __toasts)));
