@@ -105,7 +105,7 @@ fun ArtistScreen(vm: AppViewModel, route: Route.ArtistRoute, pad: PaddingValues)
                         }
                         SectionHeader("Songs")
                     }
-                    itemsIndexed(page.tracks, key = { _, t -> "ar-" + t.id }) { i, t -> TrackRow(vm, t, onClick = { vm.playTracks(page.tracks, i) }) }
+                    itemsIndexed(page.tracks, key = { i, t -> "ar-$i-" + t.id }) { i, t -> TrackRow(vm, t, onClick = { vm.playTracks(page.tracks, i) }) }
                     loadMoreFooter(page.tracks.size, state.loadingMore, page.next != null) { vm.loadMoreArtist(route.id) }
                 }
             }

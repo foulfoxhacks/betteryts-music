@@ -886,11 +886,12 @@ function go(view, arg = null, push = true) {
   if (!views[view]) view = 'home';
   route = { view, arg };
   if (push) { hist.splice(hpos + 1); hist.push(route); hpos = hist.length - 1; }
-  document.body.classList.remove('full');
-  render();
+  leaveFull(); render();
 }
-function back() { if (hpos > 0) { hpos--; route = hist[hpos]; render(); } }
-function forward() { if (hpos < hist.length - 1) { hpos++; route = hist[hpos]; render(); } }
+// The full player covers the page, so going anywhere closes it (and a hidden panel hides again).
+function leaveFull() { document.body.classList.remove('full'); applyLayout(); }
+function back() { if (hpos > 0) { hpos--; route = hist[hpos]; leaveFull(); render(); } }
+function forward() { if (hpos < hist.length - 1) { hpos++; route = hist[hpos]; leaveFull(); render(); } }
 let renderSeq = 0;
 async function render() {
   const seq = ++renderSeq;
@@ -1619,7 +1620,7 @@ $('full').onclick = toggleFull;
 $('mini').onclick = () => toggleMini();
 $('bar-art').onclick = toggleFull; $('bar-art').style.cursor = 'pointer';
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { hideCtx(); document.body.classList.remove('full'); applyLayout(); }
+  if (e.key === 'Escape') { hideCtx(); leaveFull(); }
   if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); back(); return; }
   if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); forward(); return; }
   if (e.ctrlKey || e.metaKey) {
