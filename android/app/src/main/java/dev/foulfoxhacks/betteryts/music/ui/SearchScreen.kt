@@ -96,7 +96,7 @@ fun SearchScreen(vm: AppViewModel, pad: PaddingValues) {
                     null -> RecentSearches(vm, pad) { q -> vm.submitSearch(q); done() }
                     Load.Loading -> Loading()
                     is Load.Failed -> ErrorBox(r.message) { vm.submitSearch(vm.submittedQuery) }
-                    is Load.Ready -> Results(vm, r, pad)
+                    is Load.Ready -> Results(vm, r, pad, done)
                 }
             }
         }
@@ -104,7 +104,7 @@ fun SearchScreen(vm: AppViewModel, pad: PaddingValues) {
 }
 
 @Composable
-private fun Results(vm: AppViewModel, r: Load.Ready<List<Item>>, pad: PaddingValues) {
+private fun Results(vm: AppViewModel, r: Load.Ready<List<Item>>, pad: PaddingValues, done: () -> Unit) {
     if (r.value.isEmpty()) {
         EmptyNote("No results", "Try different words, or another filter.")
         return
@@ -113,9 +113,9 @@ private fun Results(vm: AppViewModel, r: Load.Ready<List<Item>>, pad: PaddingVal
     LazyColumn(contentPadding = PaddingValues(bottom = pad.calculateBottomPadding())) {
         itemsIndexed(r.value) { _, item ->
             when (item) {
-                is Item.TrackItem -> TrackRow(vm, item.track, onClick = { vm.playTracks(tracks, tracks.indexOf(item.track)) })
-                is Item.CollectionItem -> CollectionRow(item.collection) { vm.playCollection(item.collection) }
-                is Item.ArtistItem -> ArtistRow(item.artist) { vm.openArtist(item.artist.id, item.artist.name) }
+                is Item.TrackItem -> TrackRow(vm, item.track, onClick = { done(); vm.playTracks(tracks, tracks.indexOf(item.track)) })
+                is Item.CollectionItem -> CollectionRow(item.collection) { done(); vm.playCollection(item.collection) }
+                is Item.ArtistItem -> ArtistRow(item.artist) { done(); vm.openArtist(item.artist.id, item.artist.name) }
             }
         }
         item {

@@ -153,15 +153,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var captionsOn by mutableStateOf(playPrefs.getBoolean("captions", true))
         private set
 
-    /** Video or song: song mode shows the artwork over the (still playing) video. Remembered. */
-    var videoMode by mutableStateOf(playPrefs.getBoolean("video", true))
-        private set
-
-    fun changeVideoMode(on: Boolean) {
-        videoMode = on
-        playPrefs.edit().putBoolean("video", on).apply()
-    }
-
     /**
      * Per-song lyric timing in seconds (+ = lines later). LRCLIB times lyrics to the album audio;
      * a music video with an intro or a different cut is off by a fixed amount, so it's remembered.
@@ -256,7 +247,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         artistPages[id] = cur.copy(loadingMore = true)
         io {
             try {
-                val more = Core.artist(id, next)
+                val more = Core.artist(id, next, cur.value.artist.name)
                 artistPages[id] = Load.Ready(cur.value.copy(tracks = (cur.value.tracks + more.tracks).distinctBy { it.id }, next = more.next))
             } catch (e: CoreException) {
                 artistPages[id] = cur
@@ -1430,7 +1421,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     private fun addAllLocal(tracks: List<Track>) = io {
         val wasEmpty = queue.current == null
         applyQueue(Core.queueAddAll(tracks))
-        if (wasEmpty) playCurrent() else message = "Added ${tracks.size} songs to the queue"
+        if (wasEmpty) playCurrent() else message = "Added ${songs(tracks.size)} to the queue"
     }
 
     fun removeFromQueue(position: Int) {
@@ -1774,7 +1765,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     fun removeManyFromPlaylist(id: String, indexes: List<Int>) = io {
         val (lib, n) = Core.removeManyFromPlaylist(id, indexes)
         library = lib
-        message = "Removed ${(n as? Number)?.toInt() ?: 0} songs"
+        message = "Removed ${songs((n as? Number)?.toInt() ?: 0)}"
     }
 
     fun addManyToPlaylist(id: String, tracks: List<Track>) = io {
@@ -2595,8 +2586,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
             library = lib
             message = buildList {
                 if (s.playlistsAdded + s.playlistsUpdated > 0) add("${s.playlistsAdded + s.playlistsUpdated} playlists")
-                if (s.favoritesAdded > 0) add("${s.favoritesAdded} liked songs")
-                if (s.artistsAdded > 0) add("${s.artistsAdded} artists")
+                if (s.favoritesAdded > 0) add(counted(s.favoritesAdded, "liked song"))
+                if (s.artistsAdded > 0) add(counted(s.artistsAdded, "artist"))
             }.let { if (it.isEmpty()) "Already up to date" else "Imported " + it.joinToString(", ") } +
                 if (s.playlistsSkipped > 0) " (${s.playlistsSkipped} playlists skipped: playlist limit reached)" else ""
             if (s.artistsAdded > 0) refreshFeed()

@@ -23,8 +23,31 @@ fn is_noise(inner: &str) -> bool {
 	NOISE.iter().any(|w| low.split(|c: char| !c.is_alphanumeric() && c != '/').any(|tok| tok == *w) || low == *w)
 }
 
+/// Where the bracket that was just opened closes, skipping pairs of the same kind inside it.
+fn closing(rest: &str, open: char, close: char) -> Option<usize> {
+	let mut depth = 0;
+	for (i, c) in rest.char_indices() {
+		if c == open {
+			depth += 1;
+		} else if c == close {
+			if depth == 0 {
+				return Some(i);
+			}
+			depth -= 1;
+		}
+	}
+	None
+}
+
 /// Drops "(Official Video)", "[Lyrics]", "【MV】" and similar, keeping "(Remix)", "(feat. X)", etc.
 pub fn clean_title(title: &str) -> String {
+	strip_noise(title, 0).trim_matches(|c: char| c == '-' || c == '|' || c.is_whitespace()).to_string()
+}
+
+/// Brackets nested deeper than any real title's are kept as they are, so a bogus one can't exhaust the stack.
+const MAX_NESTING: u8 = 4;
+
+fn strip_noise(title: &str, depth: u8) -> String {
 	let mut out = String::with_capacity(title.len());
 	let mut chars = title.char_indices().peekable();
 	while let Some((i, c)) = chars.next() {
@@ -37,12 +60,16 @@ pub fn clean_title(title: &str) -> String {
 				continue;
 			}
 		};
-		match title[i + c.len_utf8()..].find(close) {
+		match closing(&title[i + c.len_utf8()..], c, close) {
 			Some(rel) => {
+				// Inside out: "(Live (2024) [Official Video])" is worth keeping as "(Live (2024))".
 				let inner = &title[i + c.len_utf8()..i + c.len_utf8() + rel];
+				let inner = if depth < MAX_NESTING { strip_noise(inner, depth + 1) } else { inner.to_string() };
 				let end = i + c.len_utf8() + rel + close.len_utf8();
-				if !is_noise(inner) {
-					out.push_str(&title[i..end]);
+				if !inner.is_empty() && !is_noise(&inner) {
+					out.push(c);
+					out.push_str(&inner);
+					out.push(close);
 				}
 				while chars.peek().is_some_and(|(j, _)| *j < end) {
 					chars.next();
@@ -51,8 +78,7 @@ pub fn clean_title(title: &str) -> String {
 			None => out.push(c),
 		}
 	}
-	let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
-	collapsed.trim_matches(|c: char| c == '-' || c == '|' || c.is_whitespace()).to_string()
+	out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn squash(s: &str) -> String {
@@ -103,6 +129,12 @@ mod tests {
 		assert_eq!(clean_title("Midnight City (Eric Prydz Remix)"), "Midnight City (Eric Prydz Remix)");
 		assert_eq!(clean_title("Stay (feat. Justin Bieber) (Official Audio)"), "Stay (feat. Justin Bieber)");
 		assert_eq!(clean_title("Unclosed (paren"), "Unclosed (paren");
+		assert_eq!(clean_title("Snooze (Lyrics (Clean))"), "Snooze");
+		assert_eq!(clean_title("Song (Remix (2024)) [HD]"), "Song (Remix (2024))");
+		assert_eq!(clean_title("Song (Live (2024) [Official Video])"), "Song (Live (2024))");
+		assert_eq!(clean_title("Song (-2 Semitones) [-1]"), "Song (-2 Semitones) [-1]");
+		let deep = format!("Song {}{}", "(".repeat(20_000), ")".repeat(20_000));
+		assert!(clean_title(&deep).starts_with("Song"), "absurd nesting doesn't overflow the stack");
 	}
 
 	#[test]

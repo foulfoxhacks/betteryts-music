@@ -197,7 +197,7 @@ fun HomeScreen(vm: AppViewModel, pad: PaddingValues) {
                                 Column(Modifier.width(144.dp).clickable { vm.openUserPlaylist(p.id) }) {
                                     RemoteImage(p.tracks.firstOrNull()?.art, Modifier.size(144.dp))
                                     Text(p.name, Modifier.padding(top = 8.dp), color = Brand.Paper, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(if (p.fromYouTube) "From YouTube · ${p.tracks.size}" else "${p.tracks.size} songs", color = Brand.Muted, fontSize = 12.sp)
+                                    Text(if (p.fromYouTube) "From YouTube · ${p.tracks.size}" else songs(p.tracks.size), color = Brand.Muted, fontSize = 12.sp)
                                 }
                             }
                         }
@@ -267,7 +267,7 @@ private fun QuickPicks(vm: AppViewModel, tracks: List<Track>) {
                         Modifier.fillMaxWidth().clickable { if (vm.pluginOn("radio") && !t.isLocal) vm.startRadio(t) else vm.playTracks(tracks, index) }.padding(start = 8.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RemoteImage(t.art, Modifier.size(48.dp))
+                        RemoteImage(t.art, Modifier.size(48.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp)))
                         Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                             Text(t.title, color = Brand.Paper, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(t.subtitle, color = Brand.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

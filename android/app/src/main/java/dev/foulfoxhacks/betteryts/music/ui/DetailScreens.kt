@@ -237,7 +237,7 @@ fun UserPlaylistScreen(vm: AppViewModel, id: String, pad: PaddingValues) {
                         items(vm.library.playlists.filter { it.id != p.id }, key = { "m-" + it.id }) { other ->
                             Column(Modifier.fillMaxWidth().clickable { merging = false; vm.mergePlaylists(p.id, other.id, deleteAfter) }.padding(vertical = 10.dp)) {
                                 Text(other.name, color = Brand.Paper, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-                                Text("${other.tracks.size} songs", color = Brand.Muted, fontSize = 12.sp)
+                                Text(songs(other.tracks.size), color = Brand.Muted, fontSize = 12.sp)
                             }
                         }
                     }

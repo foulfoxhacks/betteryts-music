@@ -67,7 +67,7 @@ object Core {
 
     suspend fun video(id: String) = Track.from(obj("video", args("id" to id))) ?: throw CoreException("Couldn't load that song")
     suspend fun playlist(id: String, page: String? = null) = CollectionPage.from(obj("playlist", args("id" to id, "page" to page)))
-    suspend fun artist(id: String, page: String? = null) = ArtistPage.from(obj("artist", args("id" to id, "page" to page)))
+    suspend fun artist(id: String, page: String? = null, name: String? = null) = ArtistPage.from(obj("artist", args("id" to id, "page" to page, "name" to name)))
 
     suspend fun feed(): Pair<List<Track>, Int> {
         val o = obj("feed")

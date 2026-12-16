@@ -61,6 +61,7 @@ pub fn track_from_panel(v: &Value) -> Option<Track> {
 		duration,
 		live: false,
 		plays,
+		raw_title: None,
 	})
 }
 

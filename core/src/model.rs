@@ -26,6 +26,9 @@ pub struct Track {
 	/// "8.8M plays" (from the video's view count), when known.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub plays: Option<String>,
+	/// The title before cleanup, when that changed it: hidden words match it too. Never saved or sent.
+	#[serde(skip)]
+	pub raw_title: Option<String>,
 }
 
 /// 8_812_345 → "8.8M plays", the way music apps show it.
@@ -117,7 +120,6 @@ pub fn track_from(v: &Value, fallback_artist: Option<(&str, &str)>) -> Option<Tr
 	let (title, artist) = music::split_title(&raw_title, &channel_name);
 	Some(Track {
 		id,
-		title,
 		artist,
 		artist_id: channel_id,
 		thumbnail: https(s(v, "thumbnail")),
@@ -125,6 +127,8 @@ pub fn track_from(v: &Value, fallback_artist: Option<(&str, &str)>) -> Option<Tr
 		duration_seconds: v.get("durationSeconds").and_then(Value::as_u64).map(|x| x as u32),
 		live: v.get("live").and_then(Value::as_bool).unwrap_or(false),
 		plays: plays_from(v),
+		raw_title: Some(raw_title).filter(|r| *r != title),
+		title,
 	})
 }
 

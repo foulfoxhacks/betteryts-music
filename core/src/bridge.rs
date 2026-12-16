@@ -113,7 +113,7 @@ fn station_step(station: Station, epoch: u64, step: impl FnOnce(&mut Station, &c
 	// Smart mix: reorder the page by genre, tempo, key and taste, and say why.
 	let mut why = serde_json::Map::new();
 	if station.mix == crate::stations::Mix::Smart && !outcome.tracks.is_empty() {
-		let seed = Track { id: station.radio_from.clone().unwrap_or_default(), title: station.seed.title.clone(), artist: String::new(), artist_id: None, thumbnail: None, duration: None, duration_seconds: None, live: false, plays: None };
+		let seed = Track { id: station.radio_from.clone().unwrap_or_default(), title: station.seed.title.clone(), artist: String::new(), artist_id: None, thumbnail: None, duration: None, duration_seconds: None, live: false, plays: None, raw_title: None };
 		let (features, taste) = with_state(|s| Ok((s.store.lib.features.clone(), crate::recommend::taste(&s.store.lib))))?;
 		let ranked = crate::recommend::rerank(&seed, std::mem::take(&mut outcome.tracks), &features, &taste);
 		for (t, w) in ranked {
@@ -301,7 +301,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 		"stations.list" => with_state(|s| stations_view(s)),
 
 		"playlist" => to_value(api().playlist(&arg::<String>(a, "id")?, opt_str(a, "page"))?),
-		"artist" => to_value(api().artist(&arg::<String>(a, "id")?, opt_str(a, "page"))?),
+		"artist" => to_value(api().artist(&arg::<String>(a, "id")?, opt_str(a, "page"), opt_str(a, "name"))?),
 		"feed" => {
 			let followed = with_state(|s| Ok(s.store.lib.followed.clone()))?;
 			let (mut tracks, failed) = api().feed(&followed, 60);
@@ -1046,6 +1046,7 @@ fn handle(method: &str, a: &Value) -> Result<Value, CoreError> {
 						duration_seconds: value.get("durationSeconds").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
 						live: value.get("live").and_then(Value::as_bool).unwrap_or(false),
 						plays: value.get("plays").and_then(Value::as_str).map(str::to_string),
+						raw_title: None,
 					};
 					shared_entries.push(crate::library::HistoryEntry { track, played_at: at });
 				}

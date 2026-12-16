@@ -139,7 +139,7 @@ private fun SheetRow(icon: ImageVector, label: String, onClick: () -> Unit) {
 private fun Recap(vm: AppViewModel) {
     val top = vm.recap
     Column(Modifier.fillMaxWidth().padding(start = 64.dp, end = 20.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("${vm.library.history.size} songs in your recent history", color = Brand.Muted, fontSize = 12.sp)
+        Text("${songs(vm.library.history.size)} in your recent history", color = Brand.Muted, fontSize = 12.sp)
         if (top.isEmpty()) Text("Play some music and your top artists show up here.", color = Brand.Muted, fontSize = 13.sp)
         top.forEachIndexed { i, (artist, n) ->
             Row(verticalAlignment = Alignment.CenterVertically) {
