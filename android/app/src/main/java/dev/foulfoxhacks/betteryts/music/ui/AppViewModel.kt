@@ -257,7 +257,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
         io {
             try {
                 val more = Core.artist(id, next)
-                artistPages[id] = Load.Ready(cur.value.copy(tracks = cur.value.tracks + more.tracks, next = more.next))
+                artistPages[id] = Load.Ready(cur.value.copy(tracks = (cur.value.tracks + more.tracks).distinctBy { it.id }, next = more.next))
             } catch (e: CoreException) {
                 artistPages[id] = cur
                 throw e
