@@ -23,6 +23,22 @@ fn is_noise(inner: &str) -> bool {
 	NOISE.iter().any(|w| low.split(|c: char| !c.is_alphanumeric() && c != '/').any(|tok| tok == *w) || low == *w)
 }
 
+/// Where the bracket that was just opened closes, skipping pairs of the same kind inside it.
+fn closing(rest: &str, open: char, close: char) -> Option<usize> {
+	let mut depth = 0;
+	for (i, c) in rest.char_indices() {
+		if c == open {
+			depth += 1;
+		} else if c == close {
+			if depth == 0 {
+				return Some(i);
+			}
+			depth -= 1;
+		}
+	}
+	None
+}
+
 /// Drops "(Official Video)", "[Lyrics]", "【MV】" and similar, keeping "(Remix)", "(feat. X)", etc.
 pub fn clean_title(title: &str) -> String {
 	let mut out = String::with_capacity(title.len());
@@ -37,7 +53,7 @@ pub fn clean_title(title: &str) -> String {
 				continue;
 			}
 		};
-		match title[i + c.len_utf8()..].find(close) {
+		match closing(&title[i + c.len_utf8()..], c, close) {
 			Some(rel) => {
 				let inner = &title[i + c.len_utf8()..i + c.len_utf8() + rel];
 				let end = i + c.len_utf8() + rel + close.len_utf8();
@@ -103,6 +119,8 @@ mod tests {
 		assert_eq!(clean_title("Midnight City (Eric Prydz Remix)"), "Midnight City (Eric Prydz Remix)");
 		assert_eq!(clean_title("Stay (feat. Justin Bieber) (Official Audio)"), "Stay (feat. Justin Bieber)");
 		assert_eq!(clean_title("Unclosed (paren"), "Unclosed (paren");
+		assert_eq!(clean_title("Snooze (Lyrics (Clean))"), "Snooze");
+		assert_eq!(clean_title("Song (Remix (2024)) [HD]"), "Song (Remix (2024))");
 	}
 
 	#[test]

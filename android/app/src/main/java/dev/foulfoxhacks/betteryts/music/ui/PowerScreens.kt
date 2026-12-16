@@ -83,7 +83,7 @@ private fun SmartCard(sp: SmartPlaylist, pinned: Boolean, onClick: () -> Unit) {
             if (pinned) Icon(AppIcons.Pin, "Pinned", Modifier.align(Alignment.TopEnd).padding(6.dp).size(18.dp), tint = Brand.Gold)
         }
         Text(sp.name, Modifier.padding(top = 8.dp), color = Brand.Paper, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text("${sp.count} songs · ${if (sp.builtIn) "Smart" else "Yours"}", color = Brand.Muted, fontSize = 12.sp, maxLines = 1)
+        Text("${songs(sp.count)} · ${if (sp.builtIn) "Smart" else "Yours"}", color = Brand.Muted, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -310,10 +310,10 @@ fun LazyListScope.pinnedShelf(vm: AppViewModel) {
     val pins = lib.pinned.mapNotNull { key ->
         val (kind, id) = key.substringBefore(':') to key.substringAfter(':')
         when (kind) {
-            "playlist" -> lib.playlist(id)?.let { p -> Pin(key, p.name, "${p.tracks.size} songs", p.tracks.firstOrNull()?.art) { vm.openUserPlaylist(p.id) } }
+            "playlist" -> lib.playlist(id)?.let { p -> Pin(key, p.name, songs(p.tracks.size), p.tracks.firstOrNull()?.art) { vm.openUserPlaylist(p.id) } }
             "artist" -> lib.followed.firstOrNull { it.id == id }?.let { a -> Pin(key, a.name, "Artist", a.thumbnail) { vm.openArtist(a.id, a.name) } }
             "station" -> (vm.stations.saved + vm.stations.recent).firstOrNull { it.id == id }?.let { st -> Pin(key, st.label, "Station", st.art) { vm.resumeStation(st) } }
-            "smart" -> vm.smartPlaylists.firstOrNull { it.id == id }?.let { sp -> Pin(key, sp.name, "${sp.count} songs", sp.art.firstOrNull()) { vm.openSmart(sp) } }
+            "smart" -> vm.smartPlaylists.firstOrNull { it.id == id }?.let { sp -> Pin(key, sp.name, songs(sp.count), sp.art.firstOrNull()) { vm.openSmart(sp) } }
             else -> null
         }
     }

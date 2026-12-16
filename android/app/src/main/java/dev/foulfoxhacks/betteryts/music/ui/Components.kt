@@ -111,6 +111,8 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+internal fun songs(n: Int) = if (n == 1) "1 song" else "$n songs"
+
 /** A flat, rounded surface for grouped content (replaces the old framed panels). */
 fun Modifier.card(): Modifier = this.clip(RoundedCornerShape(16.dp)).background(Brand.Surface)
 
@@ -266,7 +268,7 @@ fun AddToPlaylistDialog(vm: AppViewModel, track: Track) {
                 items(vm.library.playlists, key = { it.id }) { p ->
                     Column(Modifier.fillMaxWidth().clickable { vm.playlistPickerFor = null; vm.addToPlaylist(p.id, track) }.padding(vertical = 10.dp)) {
                         Text(p.name, color = Brand.Paper, fontWeight = FontWeight.Bold)
-                        Text("${p.tracks.size} songs", color = Brand.Muted, fontSize = 12.sp)
+                        Text(songs(p.tracks.size), color = Brand.Muted, fontSize = 12.sp)
                     }
                 }
             }

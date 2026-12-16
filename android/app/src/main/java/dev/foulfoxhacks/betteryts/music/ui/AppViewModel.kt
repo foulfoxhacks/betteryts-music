@@ -153,15 +153,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     var captionsOn by mutableStateOf(playPrefs.getBoolean("captions", true))
         private set
 
-    /** Video or song: song mode shows the artwork over the (still playing) video. Remembered. */
-    var videoMode by mutableStateOf(playPrefs.getBoolean("video", true))
-        private set
-
-    fun changeVideoMode(on: Boolean) {
-        videoMode = on
-        playPrefs.edit().putBoolean("video", on).apply()
-    }
-
     /**
      * Per-song lyric timing in seconds (+ = lines later). LRCLIB times lyrics to the album audio;
      * a music video with an intro or a different cut is off by a fixed amount, so it's remembered.
@@ -1430,7 +1421,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     private fun addAllLocal(tracks: List<Track>) = io {
         val wasEmpty = queue.current == null
         applyQueue(Core.queueAddAll(tracks))
-        if (wasEmpty) playCurrent() else message = "Added ${tracks.size} songs to the queue"
+        if (wasEmpty) playCurrent() else message = "Added ${songs(tracks.size)} to the queue"
     }
 
     fun removeFromQueue(position: Int) {
@@ -1774,7 +1765,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
     fun removeManyFromPlaylist(id: String, indexes: List<Int>) = io {
         val (lib, n) = Core.removeManyFromPlaylist(id, indexes)
         library = lib
-        message = "Removed ${(n as? Number)?.toInt() ?: 0} songs"
+        message = "Removed ${songs((n as? Number)?.toInt() ?: 0)}"
     }
 
     fun addManyToPlaylist(id: String, tracks: List<Track>) = io {

@@ -174,7 +174,6 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
             LazyColumn(state = list, modifier = Modifier.weight(1f), contentPadding = PaddingValues(bottom = bottom + 16.dp)) {
                 item {
                     Column {
-                        SongVideoSwitch(vm, track)
                         TitleRow(vm, track)
                     }
                 }
@@ -236,16 +235,6 @@ fun PreviousQueuesDialog(vm: AppViewModel, state: Load<List<dev.foulfoxhacks.bet
         },
         confirmButton = { androidx.compose.material3.TextButton(onClick = { vm.closePreviousQueues() }) { Text("Close", color = Brand.Muted) } },
     )
-}
-
-/** "Song | Video": song shows the artwork in the video's place (the audio is the same either way). */
-@Composable
-private fun SongVideoSwitch(vm: AppViewModel, track: Track) {
-    if (track.isLocal) return // files on the phone have no video
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
-        Chip("Song", !vm.videoMode) { vm.changeVideoMode(false) }
-        Chip("Video", vm.videoMode) { vm.changeVideoMode(true) }
-    }
 }
 
 @Composable
@@ -334,7 +323,7 @@ private fun PlayerTopBar(vm: AppViewModel, track: Track) {
                             menu = false
                             scope.launch {
                                 copyText(context, "ProTV playlist", vm.protvQueue())
-                                vm.message = "Copied ${vm.queue.tracks.size} songs as a ProTV playlist"
+                                vm.message = "Copied ${songs(vm.queue.tracks.size)} as a ProTV playlist"
                             }
                         },
                     )
@@ -634,7 +623,7 @@ private fun Controls(vm: AppViewModel, player: PlayerController) {
         }
         IconButton(onClick = { vm.previous() }) { Icon(AppIcons.Previous, "Previous", Modifier.size(32.dp), tint = Brand.Paper) }
         Box(
-            Modifier.size(72.dp).background(Brand.Gold).clickable(onClick = vm::togglePlay),
+            Modifier.size(72.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Brand.Gold).clickable(onClick = vm::togglePlay),
             contentAlignment = Alignment.Center,
         ) {
             Icon(if (player.playing) AppIcons.Pause else AppIcons.Play, if (player.playing) "Pause" else "Play", Modifier.size(40.dp), tint = Brand.GoldInk)

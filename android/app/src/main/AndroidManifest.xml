@@ -26,10 +26,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.BetterYTSMusic">
 
-        <!-- configChanges: rotating or resizing must not recreate the activity, or the player would reload. -->
+        <!-- configChanges: rotating, resizing or a new text size must not recreate the activity, or the player would reload. -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale|fontWeightAdjustment"
             android:exported="true"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
