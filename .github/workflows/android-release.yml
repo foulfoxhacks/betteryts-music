@@ -105,12 +105,14 @@ jobs:
 
       - name: Prepare release assets and checksums
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p release-assets
           cp android/app/build/outputs/apk/sideload/release/*.apk release-assets/
           cp android/app/build/outputs/bundle/playRelease/*.aab release-assets/
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
-          printf 'Release tag: %s\nCommit: %s\n' "${{ inputs.tag || github.ref_name }}" "$GITHUB_SHA" > release-assets/BUILD-INFO.txt
+          printf 'Release tag: %s\nCommit: %s\n' "$RELEASE_TAG" "$GITHUB_SHA" > release-assets/BUILD-INFO.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
