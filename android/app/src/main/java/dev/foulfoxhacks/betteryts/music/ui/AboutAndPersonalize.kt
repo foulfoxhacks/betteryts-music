@@ -230,7 +230,7 @@ fun SyncCard(vm: AppViewModel) {
             }
         }
     }
-    Column(Modifier.fillMaxWidth().card().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp).card().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Listening history sharing", color = Brand.Paper, fontWeight = FontWeight.Bold)
         Text("A separate encrypted vault. Each device must opt in. Shares up to 300 recent YouTube plays; device files never leave this phone.", color = Brand.Muted, fontSize = 12.sp)
         val history = vm.historySyncStatus
