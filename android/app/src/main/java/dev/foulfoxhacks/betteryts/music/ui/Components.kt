@@ -120,6 +120,10 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** Cover-grid columns: three on a phone, up to six on a wide screen. */
+@Composable
+internal fun gridColumns() = (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp / 170).coerceIn(3, 6)
+
 internal fun counted(n: Number, one: String) = if (n.toLong() == 1L) "1 $one" else "$n ${one}s"
 
 internal fun songs(n: Int) = counted(n, "song")

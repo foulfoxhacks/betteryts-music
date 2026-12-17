@@ -311,6 +311,7 @@ private fun MixCard(name: String, seed: Track, index: Int, onClick: () -> Unit) 
 @Composable
 private fun SpeedDial(vm: AppViewModel, tracks: List<Track>) {
     val pages = tracks.chunked(9)
+    val columns = gridColumns()
     val pager = androidx.compose.foundation.pager.rememberPagerState { pages.size }
     Column(Modifier.padding(top = 14.dp)) {
         Row(
@@ -330,13 +331,13 @@ private fun SpeedDial(vm: AppViewModel, tracks: List<Track>) {
             pageSpacing = 12.dp,
         ) { p ->
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                pages[p].chunked(3).forEachIndexed { r, row ->
+                pages[p].chunked(columns).forEachIndexed { r, row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.forEachIndexed { c, t ->
-                            val index = p * 9 + r * 3 + c
+                            val index = p * 9 + r * columns + c
                             DialTile(t, Modifier.weight(1f)) { vm.playTracks(tracks, index) }
                         }
-                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                        repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             }
