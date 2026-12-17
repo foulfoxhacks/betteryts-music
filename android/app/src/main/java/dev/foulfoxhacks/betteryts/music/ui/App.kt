@@ -227,7 +227,7 @@ fun App(vm: AppViewModel, player: PlayerController) {
                 }
             }
             vm.newPlaylistWith?.let { tracks ->
-                NamePlaylistDialog("New playlist", "", "Create", onDismiss = { vm.newPlaylistWith = null }) { name ->
+                TextPromptDialog("New playlist", "", "Create", onDismiss = { vm.newPlaylistWith = null }) { name ->
                     vm.newPlaylistWith = null
                     vm.createPlaylist(name, tracks, open = tracks.isEmpty())
                 }

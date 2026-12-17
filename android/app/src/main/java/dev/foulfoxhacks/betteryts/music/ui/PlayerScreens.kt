@@ -31,6 +31,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -186,7 +187,7 @@ fun NowPlaying(vm: AppViewModel, player: PlayerController, top: Dp, bottom: Dp, 
                 }
                 when (tab) {
                     PlayerTab.UpNext -> if (vm.room != null) roomPanel(vm) else upNext(vm, q)
-                    PlayerTab.Lyrics -> lyricsItems(vm, track, lyricLine)
+                    PlayerTab.Lyrics -> lyricsItems(vm, track, lyricLine, list)
                     PlayerTab.Related -> related(vm, track)
                 }
                 item(key = "plugin-panels") { PluginPanels(vm) }
@@ -437,17 +438,25 @@ private fun LazyListScope.related(vm: AppViewModel, track: Track) {
     }
 }
 
-/** Rows above the first lyric line in the player's list: title, seek bar, controls, tabs, header. */
-private const val LYRICS_FIRST_ROW = 5
+/** Rows above the first lyric line in the player's list: title, seek bar, controls, tabs, header, tools. */
+private const val LYRICS_FIRST_ROW = 6
 
 /** Synced lyrics, one row per line: the current line is highlighted; tap a line to jump there. */
-private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntState) {
+private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntState, list: androidx.compose.foundation.lazy.LazyListState) {
     item(key = "lyrics-head") {
         LaunchedEffect(track.id) { vm.loadLyrics(track) }
         Text("LYRICS FROM LRCLIB", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = LabelStyle, fontSize = 10.sp, color = Brand.Muted)
         // Timing: music videos with an intro run behind the album audio LRCLIB times to.
         if ((vm.lyrics[track.id] as? Load.Ready)?.value?.synced?.isNotEmpty() == true) LyricsTiming(vm, track)
     }
+    // Pinned, so text size and find stay in reach while the list follows the song.
+    stickyHeader(key = "lyrics-tools") {
+        val l = (vm.lyrics[track.id] as? Load.Ready)?.value
+        if (l != null && !l.instrumental && (l.synced.isNotEmpty() || l.plain != null)) LyricsTools(vm, l, list)
+    }
+    val scale = vm.lyricsScale
+    val q = vm.lyricsQuery
+    fun hit(text: String) = q.isNotEmpty() && text.contains(q, ignoreCase = true)
     when (val state = vm.lyrics[track.id]) {
         is Load.Ready -> {
             val l = state.value
@@ -459,18 +468,27 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntS
                     val active = i == current
                     Text(
                         row.text.ifBlank { "♪" },
-                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceIn(0f, ((track.durationSeconds?.toFloat() ?: Float.MAX_VALUE) - 1f).coerceAtLeast(0f))) }.padding(horizontal = 16.dp, vertical = 5.dp),
+                        Modifier.fillMaxWidth().clickable { vm.seek((row.time + vm.lyricsOffset(track.id)).coerceIn(0f, ((track.durationSeconds?.toFloat() ?: Float.MAX_VALUE) - 1f).coerceAtLeast(0f))) }
+                            .background(if (hit(row.text)) Brand.Gold.copy(alpha = 0.18f) else Color.Transparent).padding(horizontal = 16.dp, vertical = 5.dp),
                         color = when {
                             active -> Brand.Gold
                             i < current -> Brand.Muted.copy(alpha = 0.6f)
                             else -> Brand.Paper.copy(alpha = 0.85f)
                         },
-                        fontSize = if (active) 22.sp else 19.sp,
+                        fontSize = (if (active) 22 else 19).sp * scale,
                         fontWeight = if (active) FontWeight.Black else FontWeight.Bold,
-                        lineHeight = 28.sp,
+                        lineHeight = 28.sp * scale,
                     )
                 }
-                l.plain != null -> item { Text(l.plain, Modifier.padding(horizontal = 16.dp), color = Brand.Paper, fontSize = 18.sp, lineHeight = 28.sp) }
+                l.plain != null -> itemsIndexed(l.plain.lines(), key = { i, _ -> "plain-$i" }) { _, text ->
+                    Text(
+                        text,
+                        Modifier.fillMaxWidth().background(if (hit(text)) Brand.Gold.copy(alpha = 0.18f) else Color.Transparent).padding(horizontal = 16.dp),
+                        color = Brand.Paper,
+                        fontSize = 18.sp * scale,
+                        lineHeight = 28.sp * scale,
+                    )
+                }
                 else -> item { EmptyNote("No lyrics found", "LRCLIB doesn't have this song yet.") }
             }
         }
@@ -500,8 +518,13 @@ private fun LyricsAutoScroll(vm: AppViewModel, player: PlayerController, track: 
         }
     }
     val current = line.intValue
+    val dragged by list.interactionSource.collectIsDraggedAsState()
+    var draggedAt by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(dragged) { if (dragged || draggedAt != null) draggedAt = android.os.SystemClock.uptimeMillis() }
     LaunchedEffect(current) {
-        if (current >= 0 && !list.isScrollInProgress) list.animateScrollToItem((LYRICS_FIRST_ROW + current - 3).coerceAtLeast(0))
+        // The list stays where the user is reading: while finding in lyrics, and for 5 s after scrolling by hand.
+        val reading = vm.lyricsQuery.isNotBlank() || draggedAt?.let { android.os.SystemClock.uptimeMillis() - it < 5_000 } == true
+        if (current >= 0 && !list.isScrollInProgress && !reading) list.showLyric(current)
     }
 }
 
@@ -514,6 +537,40 @@ internal fun currentLyric(times: List<Float>, at: Float): Int {
         if (times[mid] <= at) lo = mid + 1 else hi = mid
     }
     return lo - 1
+}
+
+/** Scrolls a lyric line to just above the middle, clear of the pinned tools at any text size. */
+private suspend fun androidx.compose.foundation.lazy.LazyListState.showLyric(i: Int) =
+    animateScrollToItem(LYRICS_FIRST_ROW + i, -(layoutInfo.viewportSize.height * 2 / 5))
+
+/** Text size (A− / A+) and find in lyrics: matching lines are marked, and "1 of 6 ›" goes to the next one. */
+@Composable
+private fun LyricsTools(vm: AppViewModel, l: dev.foulfoxhacks.betteryts.music.core.Core.Lyrics, list: androidx.compose.foundation.lazy.LazyListState) {
+    val scope = rememberCoroutineScope()
+    val q = vm.lyricsQuery
+    fun find(text: String) = l.synced.map { it.text }.ifEmpty { l.plain?.lines().orEmpty() }.let { lines -> lines.indices.filter { text.isNotEmpty() && lines[it].contains(text, ignoreCase = true) } }
+    val hits = remember(q, l) { find(q) }
+    var at by remember(q, l) { mutableIntStateOf(0) }
+    var asking by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().background(Brand.Ink).padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Chip("A−", false) { vm.stepLyricsScale(-0.1f) }
+        Chip("A+", false) { vm.stepLyricsScale(0.1f) }
+        if (q.isEmpty()) Chip("Find", false) { asking = true }
+        else {
+            Text("“$q”", Modifier.weight(1f).clickable { asking = true }, color = Brand.Paper, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (hits.isEmpty()) Text("No match", color = Brand.Muted, fontSize = 13.sp)
+            else Chip("${at + 1} of ${hits.size} ›", true) {
+                at = (at + 1) % hits.size
+                scope.launch { list.showLyric(hits[at]) }
+            }
+            IconButton(onClick = { vm.lyricsQuery = "" }) { Icon(AppIcons.Close, "Stop finding", tint = Brand.Muted) }
+        }
+    }
+    if (asking) TextPromptDialog("Find in lyrics", q, "Find", hint = "Word or line", onDismiss = { asking = false }) { text ->
+        asking = false
+        vm.lyricsQuery = text.trim()
+        find(vm.lyricsQuery).firstOrNull()?.let { scope.launch { list.showLyric(it) } }
+    }
 }
 
 /** "Lyrics timing: Earlier · +0.5 s · Later", remembered per song. */

@@ -320,7 +320,7 @@ fun JoinRoomDialog(onDismiss: () -> Unit, onJoin: (String) -> Unit) {
 }
 
 @Composable
-fun NamePlaylistDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+fun TextPromptDialog(title: String, initial: String, confirm: String, hint: String = "Playlist name", onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var name by remember { mutableStateOf(TextFieldValue(initial, TextRange(initial.length))) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -336,7 +336,7 @@ fun NamePlaylistDialog(title: String, initial: String, confirm: String, onDismis
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { if (name.text.isNotBlank()) onConfirm(name.text) }),
-                placeholder = { Text("Playlist name", color = Brand.Muted) },
+                placeholder = { Text(hint, color = Brand.Muted) },
                 colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Brand.Gold, unfocusedBorderColor = Brand.Muted.copy(alpha = 0.45f), cursorColor = Brand.Gold, focusedTextColor = Brand.Paper, unfocusedTextColor = Brand.Paper),
             )
         },

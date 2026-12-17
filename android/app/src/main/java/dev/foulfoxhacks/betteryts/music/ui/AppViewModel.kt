@@ -161,6 +161,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
 
     fun lyricsOffset(id: String): Float = lyricsOffsets[id] ?: playPrefs.getFloat("lyr:$id", 0f)
 
+    /** Lyrics text size, 0.8×–1.6×, kept across songs and restarts. */
+    var lyricsScale by mutableStateOf(playPrefs.getFloat("lyricsScale", 1f).coerceIn(0.8f, 1.6f))
+        private set
+
+    fun stepLyricsScale(step: Float) {
+        lyricsScale = (Math.round((lyricsScale + step) * 10) / 10f).coerceIn(0.8f, 1.6f)
+        playPrefs.edit().putFloat("lyricsScale", lyricsScale).apply()
+    }
+
+    /** Find in lyrics: matching lines are marked and the list stops following the song. */
+    var lyricsQuery by mutableStateOf("")
+
     fun nudgeLyrics(id: String, step: Float) {
         val v = (Math.round((lyricsOffset(id) + step) * 10) / 10f).coerceIn(-60f, 60f)
         lyricsOffsets[id] = v
@@ -2288,6 +2300,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
 
     private fun onTrackChanged(t: Track) {
         skippedUntil = 0f
+        lyricsQuery = ""
         updateAlbumColor(t)
         if (settings.activeCommunity.isNotEmpty()) roomMain.post { sendNowPlaying(force = true) }
         dislikes = null
