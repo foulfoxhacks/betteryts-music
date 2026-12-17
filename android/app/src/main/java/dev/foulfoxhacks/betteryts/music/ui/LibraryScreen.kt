@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -91,6 +92,11 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
     }
     LaunchedEffect(tab) { if (tab == "device" && vm.deviceSongs == null) vm.loadDeviceSongs() }
 
+    // Keeps the selected tab on screen, with the one before it as a hint that the row scrolls.
+    val tabAt = (TABS.indexOfFirst { it.first == tab } - 1).coerceAtLeast(0)
+    val tabs = rememberLazyListState(tabAt)
+    LaunchedEffect(tabAt) { tabs.animateScrollToItem(tabAt) }
+
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pad) {
         item {
             Column(Modifier.padding(16.dp)) {
@@ -100,7 +106,7 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
             }
         }
         item {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(state = tabs, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(TABS) { (key, label) -> Chip(label, tab == key) { vm.libraryTab = key } }
             }
         }

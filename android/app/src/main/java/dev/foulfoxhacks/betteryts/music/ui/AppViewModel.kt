@@ -544,7 +544,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), PlayerController.L
                 if (request != radioRequest || room != null) return@io
                 val tracks = if (seed != null) listOf(seed) + page.tracks.filter { it.id != seed.id } else page.tracks
                 if (tracks.isEmpty()) throw CoreException("No radio for this one. Try a different song.")
-                val newQueue = Core.queueSet(tracks, 0, false, radio = true)
+                val newQueue = Core.queueSet(tracks, 0, false, remember = true, radio = true)
                 if (request != radioRequest || room != null) return@io
                 val keepPlaying = player?.playing == true && player?.currentId == newQueue.current?.id
                 station = page.station
