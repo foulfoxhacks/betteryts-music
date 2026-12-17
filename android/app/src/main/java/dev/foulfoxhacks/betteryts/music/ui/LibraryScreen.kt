@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -91,6 +92,12 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
     }
     LaunchedEffect(tab) { if (tab == "device" && vm.deviceSongs == null) vm.loadDeviceSongs() }
 
+    // Keeps the selected tab on screen, with the one before it as a hint that the row scrolls.
+    val tabAt = (TABS.indexOfFirst { it.first == tab } - 1).coerceAtLeast(0)
+    val tabs = rememberLazyListState(tabAt)
+    LaunchedEffect(tabAt) { tabs.animateScrollToItem(tabAt) }
+
+    val columns = gridColumns()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = pad) {
         item {
             Column(Modifier.padding(16.dp)) {
@@ -100,7 +107,7 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
             }
         }
         item {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(state = tabs, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(TABS) { (key, label) -> Chip(label, tab == key) { vm.libraryTab = key } }
             }
         }
@@ -140,7 +147,7 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
         }
 
         when (tab) {
-            "all" -> allView(vm, songs, playlists, history, q.isEmpty())
+            "all" -> allView(vm, songs, playlists, history, q.isEmpty(), columns)
 
             "songs" -> {
                 if (songs.isEmpty()) {
@@ -148,8 +155,8 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
                 } else {
                     item { PlayShuffle(onPlay = { vm.playTracks(songs, 0) }, onShuffle = { vm.playTracks(songs, 0, shuffle = true) }) }
                     if (dev.foulfoxhacks.betteryts.music.ui.theme.Brand.look.libraryGrid) {
-                        // Grid view (Settings › Customize): covers three to a row.
-                        songs.chunked(3).forEachIndexed { r, row ->
+                        // Grid view (Settings › Customize): covers, three to a row on a phone.
+                        songs.chunked(columns).forEachIndexed { r, row ->
                             item(key = "fav-row-$r") {
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     row.forEach { t ->
@@ -159,7 +166,7 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
                                             Text(t.artist, color = Brand.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
-                                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                                 }
                             }
                         }
@@ -229,7 +236,7 @@ fun LibraryScreen(vm: AppViewModel, pad: PaddingValues) {
 }
 
 /** "All": recently played grid, then Liked songs and your playlists as one list, YouTube Music style. */
-private fun LazyListScope.allView(vm: AppViewModel, songs: List<Track>, playlists: List<UserPlaylist>, history: List<Track>, unfiltered: Boolean) {
+private fun LazyListScope.allView(vm: AppViewModel, songs: List<Track>, playlists: List<UserPlaylist>, history: List<Track>, unfiltered: Boolean, columns: Int) {
     if (unfiltered) {
         pinnedShelf(vm)
         stationsShelf(vm)
@@ -238,7 +245,7 @@ private fun LazyListScope.allView(vm: AppViewModel, songs: List<Track>, playlist
     val recent = history.take(6)
     if (recent.isNotEmpty()) {
         item { SectionHeader("Recently played", Modifier.padding(top = 4.dp), action = if (unfiltered) "See all" else null) { vm.libraryTab = "history" } }
-        recent.chunked(3).forEach { row ->
+        recent.chunked(columns).forEach { row ->
             item {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     row.forEach { t ->
@@ -248,7 +255,7 @@ private fun LazyListScope.allView(vm: AppViewModel, songs: List<Track>, playlist
                             Text(t.artist, color = Brand.Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }

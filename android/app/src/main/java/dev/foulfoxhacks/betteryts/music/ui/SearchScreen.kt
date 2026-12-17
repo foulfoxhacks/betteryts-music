@@ -24,14 +24,19 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import dev.foulfoxhacks.betteryts.music.core.Item
 import dev.foulfoxhacks.betteryts.music.ui.theme.Brand
@@ -50,9 +55,11 @@ fun SearchScreen(vm: AppViewModel, pad: PaddingValues) {
     LaunchedEffect(Unit) { if (vm.submittedQuery.isEmpty()) focus.requestFocus() }
 
     Column(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {
+        // A query set elsewhere (reopened search, a suggestion) puts the cursor at its end.
+        var typed by remember { mutableStateOf(TextFieldValue()) }
         OutlinedTextField(
-            value = vm.query,
-            onValueChange = vm::onQueryChange,
+            value = if (typed.text == vm.query) typed else TextFieldValue(vm.query, TextRange(vm.query.length)),
+            onValueChange = { typed = it; if (it.text != vm.query) vm.onQueryChange(it.text) },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
             singleLine = true,
             placeholder = { Text("Songs, artists, playlists", color = Brand.Muted) },

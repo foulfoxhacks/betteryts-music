@@ -126,4 +126,5 @@ Each feature lands as its own PR; this list is updated with every merge.
 | Statistics: time by period, skips, yearly summary, off switch | 3.10 | [#17](https://github.com/foulfoxhacks/betteryts-music/pull/17) | done |
 | Stats switch: ordered toggles, plays counted by when they happen | 3.10 | [#18](https://github.com/foulfoxhacks/betteryts-music/pull/18) | done |
 | Base audit: desktop layouts that conflicted, artist "Load more" crash | - | [#36](https://github.com/foulfoxhacks/betteryts-music/pull/36) | done |
-| Base audit: Android fixes from a device pass | - | [#37](https://github.com/foulfoxhacks/betteryts-music/pull/37) | in review |
+| Base audit: Android fixes from a device pass | - | [#37](https://github.com/foulfoxhacks/betteryts-music/pull/37) | done |
+| Base audit: remaining Android screens and tablet layout | - | [#38](https://github.com/foulfoxhacks/betteryts-music/pull/38) | in review |

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,6 +38,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -45,6 +47,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -110,6 +119,10 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
         Text(text, style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp), color = if (selected) Brand.GoldInk else Brand.Paper)
     }
 }
+
+/** Cover-grid columns: three on a phone, up to six on a wide screen. */
+@Composable
+internal fun gridColumns() = (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp / 170).coerceIn(3, 6)
 
 internal fun counted(n: Number, one: String) = if (n.toLong() == 1L) "1 $one" else "$n ${one}s"
 
@@ -256,7 +269,7 @@ fun AddToPlaylistDialog(vm: AppViewModel, track: Track) {
         containerColor = Brand.Raised,
         title = { Text("Add to playlist", style = MaterialTheme.typography.titleLarge, color = Brand.Paper) },
         text = {
-            LazyColumn(Modifier.height(320.dp)) {
+            LazyColumn(Modifier.heightIn(max = 320.dp)) {
                 item {
                     Row(
                         Modifier.fillMaxWidth().clickable { vm.playlistPickerFor = null; vm.newPlaylistWith = listOf(track) }.padding(vertical = 12.dp),
@@ -308,7 +321,9 @@ fun JoinRoomDialog(onDismiss: () -> Unit, onJoin: (String) -> Unit) {
 
 @Composable
 fun NamePlaylistDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
-    var name by remember { mutableStateOf(initial) }
+    var name by remember { mutableStateOf(TextFieldValue(initial, TextRange(initial.length))) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Brand.Raised,
@@ -316,13 +331,16 @@ fun NamePlaylistDialog(title: String, initial: String, confirm: String, onDismis
         text = {
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it.take(80) },
+                onValueChange = { name = if (it.text.length <= 80) it else it.copy(it.text.take(80)) },
+                modifier = Modifier.focusRequester(focus),
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (name.text.isNotBlank()) onConfirm(name.text) }),
                 placeholder = { Text("Playlist name", color = Brand.Muted) },
                 colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Brand.Gold, unfocusedBorderColor = Brand.Muted.copy(alpha = 0.45f), cursorColor = Brand.Gold, focusedTextColor = Brand.Paper, unfocusedTextColor = Brand.Paper),
             )
         },
-        confirmButton = { TextButton(onClick = { onConfirm(name) }, enabled = name.isNotBlank()) { Text(confirm, style = ButtonTextStyle, color = Brand.Gold) } },
+        confirmButton = { TextButton(onClick = { onConfirm(name.text) }, enabled = name.text.isNotBlank()) { Text(confirm, style = ButtonTextStyle, color = Brand.Gold) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", style = ButtonTextStyle, color = Brand.Muted) } },
     )
 }
