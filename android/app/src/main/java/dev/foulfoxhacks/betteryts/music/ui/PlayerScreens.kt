@@ -441,9 +441,6 @@ private fun LazyListScope.related(vm: AppViewModel, track: Track) {
 /** Rows above the first lyric line in the player's list: title, seek bar, controls, tabs, header, tools. */
 private const val LYRICS_FIRST_ROW = 6
 
-/** Rows kept above the current line: some sit behind the pinned tools. */
-private const val LYRICS_ROWS_ABOVE = 4
-
 /** Synced lyrics, one row per line: the current line is highlighted; tap a line to jump there. */
 private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntState, list: androidx.compose.foundation.lazy.LazyListState) {
     item(key = "lyrics-head") {
@@ -458,7 +455,7 @@ private fun LazyListScope.lyricsItems(vm: AppViewModel, track: Track, line: IntS
         if (l != null && !l.instrumental && (l.synced.isNotEmpty() || l.plain != null)) LyricsTools(vm, l, list)
     }
     val scale = vm.lyricsScale
-    val q = vm.lyricsQuery.trim()
+    val q = vm.lyricsQuery
     fun hit(text: String) = q.isNotEmpty() && text.contains(q, ignoreCase = true)
     when (val state = vm.lyrics[track.id]) {
         is Load.Ready -> {
@@ -527,7 +524,7 @@ private fun LyricsAutoScroll(vm: AppViewModel, player: PlayerController, track: 
     LaunchedEffect(current) {
         // The list stays where the user is reading: while finding in lyrics, and for 5 s after scrolling by hand.
         val reading = vm.lyricsQuery.isNotBlank() || draggedAt?.let { android.os.SystemClock.uptimeMillis() - it < 5_000 } == true
-        if (current >= 0 && !list.isScrollInProgress && !reading) list.animateScrollToItem((LYRICS_FIRST_ROW + current - LYRICS_ROWS_ABOVE).coerceAtLeast(0))
+        if (current >= 0 && !list.isScrollInProgress && !reading) list.showLyric(current)
     }
 }
 
@@ -542,33 +539,37 @@ internal fun currentLyric(times: List<Float>, at: Float): Int {
     return lo - 1
 }
 
-/** Text size (A− / A+) and find in lyrics, with how many lines match. The keyboard's Search key goes to the first one. */
+/** Scrolls a lyric line to just above the middle, clear of the pinned tools at any text size. */
+private suspend fun androidx.compose.foundation.lazy.LazyListState.showLyric(i: Int) =
+    animateScrollToItem(LYRICS_FIRST_ROW + i, -(layoutInfo.viewportSize.height * 2 / 5))
+
+/** Text size (A− / A+) and find in lyrics: matching lines are marked, and "1 of 6 ›" goes to the next one. */
 @Composable
 private fun LyricsTools(vm: AppViewModel, l: dev.foulfoxhacks.betteryts.music.core.Core.Lyrics, list: androidx.compose.foundation.lazy.LazyListState) {
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    val q = vm.lyricsQuery.trim()
-    val lines = l.synced.map { it.text }.ifEmpty { l.plain?.lines().orEmpty() }
-    val matches = if (q.isEmpty()) 0 else lines.count { it.contains(q, ignoreCase = true) }
+    val scope = rememberCoroutineScope()
+    val q = vm.lyricsQuery
+    fun find(text: String) = l.synced.map { it.text }.ifEmpty { l.plain?.lines().orEmpty() }.let { lines -> lines.indices.filter { text.isNotEmpty() && lines[it].contains(text, ignoreCase = true) } }
+    val hits = remember(q, l) { find(q) }
+    var at by remember(q, l) { mutableIntStateOf(0) }
+    var asking by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().background(Brand.Ink).padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Chip("A−", false) { vm.stepLyricsScale(-0.1f) }
         Chip("A+", false) { vm.stepLyricsScale(0.1f) }
-        androidx.compose.material3.OutlinedTextField(
-            vm.lyricsQuery,
-            { vm.lyricsQuery = it },
-            Modifier.weight(1f),
-            placeholder = { Text("Find in lyrics", color = Brand.Muted, fontSize = 13.sp) },
-            trailingIcon = if (vm.lyricsQuery.isNotEmpty()) ({ Icon(AppIcons.Close, "Clear", Modifier.clickable { vm.lyricsQuery = "" }, tint = Brand.Muted) }) else null,
-            supportingText = if (q.isNotEmpty()) ({ Text(if (matches == 1) "1 line" else "$matches lines", color = Brand.Muted, fontSize = 11.sp) }) else null,
-            singleLine = true,
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
-            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
-                keyboard?.hide()
-                val first = if (q.isEmpty()) -1 else lines.indexOfFirst { it.contains(q, ignoreCase = true) }
-                if (first >= 0) scope.launch { list.animateScrollToItem((LYRICS_FIRST_ROW + first - LYRICS_ROWS_ABOVE).coerceAtLeast(0)) }
-            }),
-            textStyle = androidx.compose.ui.text.TextStyle(color = Brand.Paper, fontSize = 14.sp),
-        )
+        if (q.isEmpty()) Chip("Find", false) { asking = true }
+        else {
+            Text("“$q”", Modifier.weight(1f).clickable { asking = true }, color = Brand.Paper, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (hits.isEmpty()) Text("No match", color = Brand.Muted, fontSize = 13.sp)
+            else Chip("${at + 1} of ${hits.size} ›", true) {
+                at = (at + 1) % hits.size
+                scope.launch { list.showLyric(hits[at]) }
+            }
+            IconButton(onClick = { vm.lyricsQuery = "" }) { Icon(AppIcons.Close, "Stop finding", tint = Brand.Muted) }
+        }
+    }
+    if (asking) TextPromptDialog("Find in lyrics", q, "Find", hint = "Word or line", onDismiss = { asking = false }) { text ->
+        asking = false
+        vm.lyricsQuery = text.trim()
+        find(vm.lyricsQuery).firstOrNull()?.let { scope.launch { list.showLyric(it) } }
     }
 }
 

@@ -218,7 +218,7 @@ fun UserPlaylistScreen(vm: AppViewModel, id: String, pad: PaddingValues) {
         }
     }
     if (renaming) {
-        NamePlaylistDialog("Rename playlist", p.name, "Rename", onDismiss = { renaming = false }) { name ->
+        TextPromptDialog("Rename playlist", p.name, "Rename", onDismiss = { renaming = false }) { name ->
             renaming = false
             vm.renamePlaylist(p.id, name)
         }
